@@ -58,6 +58,8 @@ The protocol modules contain no Tauri types, so they can be tested with `cargo t
 
 ### 1. Skeleton + frame layer
 
+**Status: Done 2026-10-29** (commit 48de33d). Code split into `src/lib.rs` modules with 11 unit tests, and `examples/probe.rs` added. The UI is unchanged, and the recovery code has not been re-tested on a battery since it moved.
+
 - Split `main.rs` into the modules above.
 - Write `pace_frame.rs` with unit tests: build a known frame and check its CHKSUM and LENGTH; parse the fixtures.
 - Recovery works exactly as it does today.
