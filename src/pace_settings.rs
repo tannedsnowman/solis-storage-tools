@@ -24,8 +24,8 @@ pub enum FieldEncoding {
     EnableFlag,
     /// u16 big-endian; value = raw × `scale`.
     Unsigned16 { scale: f64 },
-    /// i16 shown as its size. Written back with the sign the pack used: this pack stores
-    /// discharge currents negative (DB), PBmsTools reads them with `Math.Abs`.
+    /// i16 shown as its size. This pack reports discharge currents negative (DB); like PBmsTools,
+    /// we read them with `Math.Abs` and write them positive.
     SignedMagnitude16 { scale: f64 },
     /// u16 (°C + 273) × 10.
     Temperature16,
@@ -450,21 +450,13 @@ pub fn round_to_decimals(value: f64, decimals: u8) -> f64 {
 }
 
 /// The raw number for `value`, or why it does not fit the field.
-fn encode_raw(field: &SettingField, value: f64, old_raw: u16) -> Result<u16, String> {
+fn encode_raw(field: &SettingField, value: f64) -> Result<u16, String> {
     let (raw, maximum_raw): (f64, f64) = match field.encoding {
         FieldEncoding::EnableFlag => (if value != 0.0 { 1.0 } else { 0.0 }, 1.0),
         FieldEncoding::Unsigned16 { scale } => ((value / scale).round(), 65_535.0),
         FieldEncoding::Unsigned8 { scale } => ((value / scale).round(), 255.0),
         FieldEncoding::Temperature16 => (((value + 273.0) * 10.0).round(), 65_535.0),
-        FieldEncoding::SignedMagnitude16 { scale } => {
-            let magnitude = (value.abs() / scale).round();
-            if magnitude > i16::MAX as f64 {
-                return Err(format!("{} {value} is too large", field.label));
-            }
-            let is_stored_negative = (old_raw as i16) < 0;
-            let signed = if is_stored_negative { -(magnitude as i16) } else { magnitude as i16 };
-            return Ok(signed as u16);
-        }
+        FieldEncoding::SignedMagnitude16 { scale } => ((value.abs() / scale).round(), i16::MAX as f64),
     };
     if !(0.0..=maximum_raw).contains(&raw) {
         return Err(format!("{} {value} does not fit the protocol field", field.label));
@@ -488,7 +480,7 @@ pub fn encode_group(group: &SettingGroup, old_info: &[u8], values: &SettingValue
     let mut info = old_info[..group.info_length].to_vec();
     for field in group.fields {
         let Some(&value) = values.get(&field_key(group, field)) else { continue };
-        let raw = encode_raw(field, value, read_raw(old_info, field))?;
+        let raw = encode_raw(field, value)?;
         match field.encoding.byte_count() {
             1 => info[field.offset] = raw as u8,
             _ => info[field.offset..field.offset + 2].copy_from_slice(&raw.to_be_bytes()),
@@ -661,11 +653,12 @@ pub fn plan_write(infos: &BTreeMap<String, Vec<u8>>, values: &SettingValues) -> 
                 continue;
             }
         };
-        if new_info[..] == old_info[..group.info_length] {
-            continue;
-        }
+        // Compared by value: a DB current read as FF92 (−110) and written as 006E (110) is no change.
         let old_values = decode_group(group, old_info).unwrap_or_default();
         let new_values = decode_group(group, &new_info).unwrap_or_default();
+        if old_values == new_values {
+            continue;
+        }
         let field_changes = group
             .fields
             .iter()
@@ -773,7 +766,8 @@ pub fn write_group(link: &mut SerialLink, address: u8, change: &GroupChange) -> 
     match read_group_info(link, address, group) {
         Ok(info) => {
             let info = info[..group.info_length].to_vec();
-            result.does_read_back_match = info == change.new_info;
+            // By value, so the pack turning a written +110 A into −110 A still counts as a match.
+            result.does_read_back_match = decode_group(group, &info) == decode_group(group, &change.new_info);
             if !result.does_read_back_match && result.problem.is_none() {
                 result.problem = Some("read-back differs from what was written".into());
             }
@@ -909,11 +903,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unchanged_values_encode_to_the_same_bytes() {
+    fn unchanged_values_encode_to_the_same_values() {
         let infos = fixture_infos();
         let values = decode_all(&infos);
         for group in &SETTING_GROUPS {
-            assert_eq!(encode_group(group, &infos[group.key], &values).unwrap(), infos[group.key], "{}", group.key);
+            let info = encode_group(group, &infos[group.key], &values).unwrap();
+            assert_eq!(decode_group(group, &info), decode_group(group, &infos[group.key]), "{}", group.key);
+            if group.key != "discharge_over_current" {
+                assert_eq!(info, infos[group.key], "{}", group.key);
+            }
         }
         let plan = plan_write(&infos, &values);
         assert!(plan.changes.is_empty());
@@ -943,14 +941,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn discharge_currents_keep_the_pack_sign() {
+    fn discharge_currents_are_written_positive_like_pbmstools() {
         let infos = fixture_infos();
         let mut values = decode_all(&infos);
         values.insert("discharge_over_current.protect".into(), 140.0);
         values.insert("over_current_2.discharge_protect".into(), 160.0);
         let plan = plan_write(&infos, &values);
         let discharge = plan.changes.iter().find(|change| change.group_key == "discharge_over_current").unwrap();
-        assert_eq!(discharge.new_info[3..5], (-140i16).to_be_bytes());
+        assert_eq!(discharge.new_info[3..5], 140u16.to_be_bytes());
+        // The other currents in the frame go positive too (the pack holds them as FF92, FF9C).
+        assert_eq!(discharge.new_info[1..3], 110u16.to_be_bytes());
+        assert_eq!(discharge.field_changes.len(), 1);
         let second_level = plan.changes.iter().find(|change| change.group_key == "over_current_2").unwrap();
         assert_eq!(second_level.new_info[0..2], 160u16.to_be_bytes());
     }
