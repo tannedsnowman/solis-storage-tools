@@ -42,6 +42,8 @@ Hint: the protocol class names look like `<HS/BS>_PACE_<232/RS485>_<model>_V<ver
 
 ## Plan: work packages
 
+**Superseded by [PLAN.md](PLAN.md) (2026-10-29).** Protocol research is done: [protocol/pace-serial-protocol.md](protocol/pace-serial-protocol.md), [protocol/settings-calibration-firmware.md](protocol/settings-calibration-firmware.md).
+
 Do 1–3 (research) first; they don't depend on each other, so separate agents can run them in parallel. Each writes one doc in `docs/protocol/` and changes no code. 4 comes next; 5–7 can then run in parallel.
 
 1. **Polling protocol** → `docs/protocol/polling.md`. Which protocol class fits this pack. Frame format (`~ VER ADR CID1 CID2 LENGTH INFO CHKSUM \r`, LENGTH checksum nibble, CHKSUM). Every read command it sends (analog values, alarms/status, version, SN, manufacturer info …), the request INFO and the reply layout byte by byte, with scaling and units. Multi-pack addressing.

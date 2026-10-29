@@ -1,0 +1,4 @@
+# COM7 9600 ADR 01
+request ~250146E50000FD94\r
+raw ~25014600E0020CFD24\r
+parsed RTN 00 (OK), 1 INFO bytes: 0C
