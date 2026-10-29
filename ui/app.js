@@ -543,6 +543,112 @@ csvRecordButton.onclick = async () => {
   }
 };
 
+// --- Padlock: one unlock for the whole app ---
+
+const ACCESS_RANK = { Locked: 0, Technician: 1, Admin: 2 };
+const ACTIVITY_REPORT_INTERVAL_MS = 30_000;
+const padlockButton = element("padlock");
+const unlockDialog = element("unlock-dialog");
+const unlockPassword = element("unlock-password");
+const unlockError = element("unlock-error");
+const passwordDialog = element("password-dialog");
+const passwordError = element("password-error");
+
+let accessLevel = "Locked";
+/** Buttons a running job has disabled stay disabled whatever the access level. */
+const busyButtons = new Set();
+let lastActivityReport = 0;
+
+function isAllowed(requiredLevel) {
+  return ACCESS_RANK[accessLevel] >= ACCESS_RANK[requiredLevel];
+}
+
+/** `data-access="technician"` or `"admin"` on a button; "Locked" (always allowed) without one. */
+function requiredLevelOf(button) {
+  return { technician: "Technician", admin: "Admin" }[button.dataset.access] ?? "Locked";
+}
+
+/** Greys out every `data-access` button the current level may not use. */
+function showAccess(status) {
+  const wasUnlocked = accessLevel !== "Locked";
+  accessLevel = status.level;
+  const isUnlocked = accessLevel !== "Locked";
+  if (wasUnlocked && !isUnlocked) log("Locked (30 minutes without use, or locked by hand).");
+  padlockButton.textContent = isUnlocked ? `🔓 ${accessLevel}` : "🔒 Locked";
+  padlockButton.classList.toggle("unlocked", isUnlocked);
+  padlockButton.title = isUnlocked
+    ? `Click to lock. Locks by itself after ${Math.ceil(status.seconds_until_lock / 60)} min without use.`
+    : "Unlock to write settings, calibrate or update firmware";
+  for (const button of document.querySelectorAll("[data-access]")) {
+    const requiredLevel = requiredLevelOf(button);
+    const allowed = isAllowed(requiredLevel);
+    button.disabled = !allowed || busyButtons.has(button);
+    button.title = allowed ? "" : `Unlock to use (${requiredLevel})`;
+  }
+}
+
+function setButtonBusy(button, isBusy) {
+  if (isBusy) busyButtons.add(button); else busyButtons.delete(button);
+  button.disabled = isBusy || !isAllowed(requiredLevelOf(button));
+}
+
+padlockButton.onclick = async () => {
+  if (accessLevel !== "Locked") return showAccess(await invoke("lock"));
+  unlockPassword.value = "";
+  unlockError.textContent = "";
+  unlockDialog.showModal();
+  unlockPassword.focus();
+};
+
+element("unlock-form").onsubmit = async event => {
+  event.preventDefault();
+  try {
+    showAccess(await invoke("unlock", { password: unlockPassword.value }));
+    unlockDialog.close();
+  } catch (error) {
+    unlockError.textContent = String(error);
+    unlockPassword.select();
+  }
+  unlockPassword.value = "";
+};
+
+element("unlock-cancel").onclick = () => unlockDialog.close();
+
+element("open-password-dialog").onclick = () => {
+  unlockDialog.close();
+  for (const input of [element("new-password"), element("repeat-password")]) input.value = "";
+  passwordError.textContent = isAllowed("Admin") ? "" : "Unlock as Admin first.";
+  passwordDialog.showModal();
+};
+
+element("password-form").onsubmit = async event => {
+  event.preventDefault();
+  const newPassword = element("new-password").value;
+  if (newPassword !== element("repeat-password").value) {
+    passwordError.textContent = "The two passwords are not the same.";
+    return;
+  }
+  try {
+    await invoke("change_password", { level: element("password-level").value, newPassword });
+    passwordDialog.close();
+  } catch (error) {
+    passwordError.textContent = String(error);
+  }
+};
+
+element("password-cancel").onclick = () => passwordDialog.close();
+
+/** Clicks and keys keep the app unlocked; told to the backend at most every 30 s. */
+async function reportActivity() {
+  if (accessLevel === "Locked" || Date.now() - lastActivityReport < ACTIVITY_REPORT_INTERVAL_MS) return;
+  lastActivityReport = Date.now();
+  showAccess(await invoke("record_activity"));
+}
+
+document.addEventListener("pointerdown", reportActivity, true);
+document.addEventListener("keydown", reportActivity, true);
+setInterval(async () => showAccess(await invoke("get_access_status")), ACTIVITY_REPORT_INTERVAL_MS);
+
 // --- Recovery ---
 
 listen("log", event => log(event.payload));
@@ -562,7 +668,7 @@ repairButton.onclick = async () => {
   const file = fileInput.files[0];
   if (!portSelect.value || !file) return log("Pick a COM port and an app file first.");
   if (file.name.toUpperCase().includes("OTA")) return log("That is an OTA file. Use the non-OTA .bin (no header).");
-  repairButton.disabled = true;
+  setButtonBusy(repairButton, true);
   try {
     log(`File: ${file.name}`);
     const image = Array.from(new Uint8Array(await file.arrayBuffer()));
@@ -570,7 +676,8 @@ repairButton.onclick = async () => {
   } catch (error) {
     log("Error: " + error);
   }
-  repairButton.disabled = false;
+  setButtonBusy(repairButton, false);
 };
 
 refreshPorts();
+invoke("get_access_status").then(showAccess);

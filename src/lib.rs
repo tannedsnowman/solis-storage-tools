@@ -1,5 +1,6 @@
 //! PACE BMS protocol and serial code, kept free of Tauri so it can be tested on its own.
 
+pub mod access_control;
 pub mod bootloader;
 pub mod live_data;
 pub mod pace_commands;

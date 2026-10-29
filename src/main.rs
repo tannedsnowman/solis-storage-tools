@@ -6,12 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use pace_bms_repair::access_control::{AccessLevel, AccessSession, AccessStatus, PasswordStore};
 use pace_bms_repair::bootloader::{JobReporter, Repairer};
 use pace_bms_repair::live_data::{self, LiveData};
 use pace_bms_repair::port_scanner::{self, BatteryState, Connection, FoundBattery, PortCandidate};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const LAST_PORT_FILE: &str = "last_port.txt";
+const PASSWORDS_FILE: &str = "passwords.txt";
 const RECORDINGS_FOLDER: &str = "PACE BMS Repair";
 /// The poll thread checks this often whether it should stop or the interval changed.
 const POLL_SLEEP_STEP: Duration = Duration::from_millis(50);
@@ -47,6 +49,8 @@ struct AppState {
     /// Each poll thread runs while this still equals the value it started with.
     polling_generation: AtomicU64,
     csv_recording: Mutex<Option<CsvRecording>>,
+    password_store: Mutex<PasswordStore>,
+    access_session: Mutex<AccessSession>,
 }
 
 impl Default for AppState {
@@ -57,6 +61,8 @@ impl Default for AppState {
             poll_interval_ms: AtomicU64::new(live_data::DEFAULT_POLL_INTERVAL_MS),
             polling_generation: AtomicU64::new(0),
             csv_recording: Mutex::default(),
+            password_store: Mutex::default(),
+            access_session: Mutex::default(),
         }
     }
 }
@@ -81,6 +87,32 @@ fn remember_last_port(app: &AppHandle, port_name: &str) {
         let _ = path.parent().map(std::fs::create_dir_all);
         let _ = std::fs::write(path, port_name);
     }
+}
+
+fn passwords_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_config_dir().ok().map(|directory| directory.join(PASSWORDS_FILE))
+}
+
+/// Loads the password hashes; on first start, saves the default ones so the file always exists.
+fn load_password_store(app: &AppHandle) -> PasswordStore {
+    let Some(path) = passwords_path(app) else { return PasswordStore::default() };
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        return PasswordStore::from_config_text(&text);
+    }
+    let store = PasswordStore::default();
+    let _ = save_password_store(app, &store);
+    store
+}
+
+fn save_password_store(app: &AppHandle, store: &PasswordStore) -> Result<(), String> {
+    let path = passwords_path(app).ok_or("no config folder")?;
+    let _ = path.parent().map(std::fs::create_dir_all);
+    std::fs::write(&path, store.to_config_text()).map_err(|error| format!("cannot save {}: {error}", path.display()))
+}
+
+/// `Ok` if the app is unlocked at `required` or higher; counts as activity for the idle lock.
+fn require_access(state: &AppState, required: AccessLevel) -> Result<(), String> {
+    state.access_session.lock().unwrap().require(required, Instant::now())
 }
 
 /// Keeps `connection` open as the active battery and tells the UI.
@@ -304,7 +336,51 @@ fn disconnect(app: AppHandle, state: State<AppState>) {
 }
 
 #[tauri::command]
+fn get_access_status(state: State<AppState>) -> AccessStatus {
+    state.access_session.lock().unwrap().status(Instant::now())
+}
+
+#[tauri::command]
+fn unlock(app: AppHandle, state: State<AppState>, password: String) -> Result<AccessStatus, String> {
+    let store = state.password_store.lock().unwrap().clone();
+    let mut session = state.access_session.lock().unwrap();
+    let level = session.unlock(&store, &password, Instant::now())?;
+    let _ = app.emit("log", format!("Unlocked as {}.", level.name()));
+    Ok(session.status(Instant::now()))
+}
+
+#[tauri::command]
+fn lock(app: AppHandle, state: State<AppState>) -> AccessStatus {
+    let mut session = state.access_session.lock().unwrap();
+    session.lock();
+    let _ = app.emit("log", "Locked.");
+    session.status(Instant::now())
+}
+
+/// The user clicked or typed: restart the 30-minute idle timer.
+#[tauri::command]
+fn record_activity(state: State<AppState>) -> AccessStatus {
+    let mut session = state.access_session.lock().unwrap();
+    session.record_activity(Instant::now());
+    session.status(Instant::now())
+}
+
+/// Admin only: sets the technician or admin password and saves the new hash.
+#[tauri::command]
+fn change_password(app: AppHandle, state: State<AppState>, level: AccessLevel, new_password: String) -> Result<(), String> {
+    require_access(&state, AccessLevel::Admin)?;
+    let mut store = state.password_store.lock().unwrap();
+    let mut changed = store.clone();
+    changed.change_password(level, &new_password)?;
+    save_password_store(&app, &changed)?;
+    *store = changed;
+    let _ = app.emit("log", format!("The {} password was changed.", level.name()));
+    Ok(())
+}
+
+#[tauri::command]
 async fn repair(app: AppHandle, port_name: String, image: Vec<u8>) -> Result<bool, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
     tauri::async_runtime::spawn_blocking(move || {
         // The recovery opens the port itself, so let go of it first.
         close_connections(&app, &app.state::<AppState>());
@@ -319,6 +395,11 @@ async fn repair(app: AppHandle, port_name: String, image: Vec<u8>) -> Result<boo
 fn main() {
     tauri::Builder::default()
         .manage(AppState::default())
+        .setup(|app| {
+            let store = load_password_store(app.handle());
+            *app.state::<AppState>().password_store.lock().unwrap() = store;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             list_ports,
             connect_auto,
@@ -329,6 +410,11 @@ fn main() {
             start_csv_recording,
             stop_csv_recording,
             disconnect,
+            get_access_status,
+            unlock,
+            lock,
+            record_activity,
+            change_password,
             repair
         ])
         .run(tauri::generate_context!())

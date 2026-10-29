@@ -24,6 +24,7 @@
         <option value="custom">Custom…</option>
       </select>
       <input id="poll-interval-custom" type="number" min="0.3" step="0.1" value="1" title="Seconds" hidden>
+      <button id="padlock" class="padlock" title="Unlock to write settings, calibrate or update firmware">🔒 Locked</button>
     </div>
     <ul id="scan-list"></ul>
     <details>
@@ -109,7 +110,7 @@
   <section id="tab-recovery" class="tab-page" hidden>
     <div class="row"><label for="port">Recovery port</label><select id="port"></select></div>
     <div class="row"><label for="file">App file (.bin)</label><input id="file" type="file" accept=".bin"></div>
-    <button id="repair" class="primary">Repair</button>
+    <button id="repair" class="primary" data-access="admin">Repair</button>
     <progress id="progress" max="100" value="0"></progress>
     <pre id="recovery-log" class="log"></pre>
   </section>
@@ -117,6 +118,39 @@
   <section id="tab-log" class="tab-page" hidden>
     <pre id="log" class="log"></pre>
   </section>
+  <dialog id="unlock-dialog">
+    <form id="unlock-form" method="dialog" class="dialog-form">
+      <strong>Unlock</strong>
+      <span class="identity">Technician: settings, calibration, rescue. Admin: also firmware, recovery, serial numbers.</span>
+      <input id="unlock-password" type="password" autocomplete="off" placeholder="Password">
+      <span id="unlock-error" class="stale"></span>
+      <div class="row">
+        <button type="button" id="open-password-dialog">Change passwords…</button>
+        <span class="spacer"></span>
+        <button type="button" id="unlock-cancel">Cancel</button>
+        <button type="submit" class="primary">Unlock</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="password-dialog">
+    <form id="password-form" method="dialog" class="dialog-form">
+      <strong>Change a password</strong>
+      <span class="identity">Admin only. The app keeps only a salted hash.</span>
+      <select id="password-level">
+        <option value="Technician">Technician</option>
+        <option value="Admin">Admin</option>
+      </select>
+      <input id="new-password" type="password" autocomplete="new-password" placeholder="New password">
+      <input id="repeat-password" type="password" autocomplete="new-password" placeholder="New password again">
+      <span id="password-error" class="stale"></span>
+      <div class="row">
+        <span class="spacer"></span>
+        <button type="button" id="password-cancel">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
 <script src="app.js"></script>
 </body>
 </html>

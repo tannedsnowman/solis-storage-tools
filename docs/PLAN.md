@@ -112,6 +112,8 @@ The protocol modules contain no Tauri types, so they can be tested with `cargo t
 
 ### 4. Global access (login)
 
+**Status: Done 2026-10-29.** `src/access_control.rs` (levels, salted SHA-256 hashes in `passwords.txt` in the app config folder, 30-min idle lock) has 7 unit tests; the backend refuses `repair` and `change_password` below Admin. No battery involved. Not yet tested: the padlock, dialogs and greyed Repair button by hand in the window.
+
 - **Padlock in the top bar.** Click it, enter the password, and the whole app is unlocked until you lock it again or 30 minutes pass without use.
 - **Levels**:
   - Locked: view, poll, export.
