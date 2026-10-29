@@ -2,6 +2,7 @@
 //!
 //! Usage:
 //! - `cargo run --example calibration_write -- COM7 <expected SN> clock` sets the pack clock to PC (local) time.
+//! - `... -- COM7 <expected SN> pack-sn <new SN>` (or `bms-sn`) writes a serial number (C4 / C3).
 //! - `cargo run --example calibration_write -- COM7 <expected SN> <target> <measured mV or mA>`
 //!   with target PackVoltage, CellReference, ChargeCurrent, DischargeCurrent or ZeroCurrent.
 //!
@@ -10,8 +11,9 @@
 use std::time::Duration;
 
 use pace_bms_repair::live_data;
-use pace_bms_repair::pace_calibration::{self, CalibrationTarget, ClockTime};
+use pace_bms_repair::pace_calibration::{self, CalibrationTarget, ClockTime, SerialNumberKind};
 use pace_bms_repair::pace_commands;
+use pace_bms_repair::pace_frame;
 use pace_bms_repair::serial_link::SerialLink;
 
 const BAUD_RATE: u32 = 9600;
@@ -54,6 +56,21 @@ fn main() -> Result<(), String> {
         println!("Writing B2 {info:02X?} ({})", time.to_text());
         pace_calibration::send_write(&mut link, ADDRESS, pace_calibration::CID2_SET_CLOCK, &info)?;
         println!("Clock after:  {}", pace_calibration::read_clock(&mut link, ADDRESS)?.to_text());
+        return Ok(());
+    }
+
+    if let Some(kind) = match what {
+        "bms-sn" => Some(SerialNumberKind::Bms),
+        "pack-sn" => Some(SerialNumberKind::Pack),
+        _ => None,
+    } {
+        let new_serial_number = arguments.get(3).ok_or("give the new serial number")?;
+        let (cid2, info) = pace_calibration::build_serial_number_request(kind, new_serial_number)?;
+        println!("C2 before: {}", pace_frame::bytes_to_hex(&pace_calibration::read_info(&mut link, ADDRESS, pace_commands::CID2_SERIAL_NUMBER, &[])?));
+        println!("Writing {cid2:02X} {}", pace_frame::bytes_to_hex(&info));
+        pace_calibration::send_write(&mut link, ADDRESS, cid2, &info)?;
+        println!("C2 after:  {}", pace_frame::bytes_to_hex(&pace_calibration::read_info(&mut link, ADDRESS, pace_commands::CID2_SERIAL_NUMBER, &[])?));
+        println!("{:?}", live_data::read_model_and_serial_number(&mut link, ADDRESS)?);
         return Ok(());
     }
 
