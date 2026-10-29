@@ -1286,6 +1286,7 @@ listen("live-error", event => showLiveError(event.payload));
 listen("cell-limits", event => {
   cellLimits = event.payload;
   if (!cellLimits) log("Could not read the cell voltage limits (D1/D3); cells are coloured without them.");
+  refreshRescueStatus().catch(error => log("Error: " + error));
 });
 listen("csv-recording", event => showCsvRecording(event.payload));
 element("refresh").onclick = refreshPorts;
@@ -1359,9 +1360,12 @@ function updateRescueBanner() {
   rescueBanner.hidden = rescueStatus === null;
   if (!rescueStatus) return;
   const isReady = isChargedEnoughToRestore();
+  const what = rescueStatus.has_backup
+    ? `Rescue limits active (since ${rescueStatus.saved_at})`
+    : "Under-voltage limits are lower than normal and there is no backup (Restore writes safe defaults)";
   element("rescue-banner-text").textContent = isReady
-    ? `Rescue limits active (since ${rescueStatus.saved_at}). The pack is charged: restore the normal limits now.`
-    : `Rescue limits active (since ${rescueStatus.saved_at}): charge the battery, then restore after charging (${describeRestoreTarget(rescueStatus)}).`;
+    ? `${what}. The pack is charged: restore the normal limits now.`
+    : `${what}: charge the battery, then restore after charging (${describeRestoreTarget(rescueStatus)}).`;
   const isTechnician = isAllowed("Technician");
   rescueRestoreButton.disabled = !isReady || !isTechnician || busyButtons.has(rescueRestoreButton);
   rescueRestoreButton.title = !isTechnician ? "Unlock to use (Technician)" : isReady ? "" : "Charge first: " + describeRestoreTarget(rescueStatus);
@@ -1369,7 +1373,9 @@ function updateRescueBanner() {
 
 /** Looks for a rescue backup of the connected pack (no serial I/O). */
 async function refreshRescueStatus() {
-  rescueStatus = connectedBattery?.state === "AppRunning" ? await invoke("get_rescue_status") : null;
+  rescueStatus = connectedBattery?.state === "AppRunning"
+    ? await invoke("get_rescue_status", { cellUnderVoltageProtectMv: cellLimits?.under_voltage.protect_mv ?? null })
+    : null;
   updateRescueBanner();
 }
 
@@ -1387,7 +1393,7 @@ rescueStartButton.onclick = async () => {
       `${change.title}: ${fieldChange.label}`, `${fieldChange.old_value.toFixed(3)} ${fieldChange.unit}`, `${fieldChange.new_value.toFixed(3)} ${fieldChange.unit}`,
     ]));
     const note = `Now: lowest cell ${formatVolts(plan.lowest_cell_voltage_mv, 3)}, pack ${formatVolts(plan.pack_voltage_mv, 2)}. `
-      + "The old limits are saved first, then each group is written in this order and read back. "
+      + "A copy of every setting on the battery is saved first, then each group is written in this order and read back. "
       + `Charge the battery now. Press Restore normal limits when the ${describeRestoreTarget(plan)}.`;
     const isConfirmed = await askSettingsConfirmation(`Low battery rescue on ${pack}?`, rows, note, "Write rescue limits");
     if (!isConfirmed) return log("Rescue cancelled.");
@@ -1405,8 +1411,11 @@ rescueStartButton.onclick = async () => {
 
 rescueRestoreButton.onclick = async () => {
   if (!rescueStatus) return;
+  const source = rescueStatus.has_backup
+    ? `the limits saved in ${rescueStatus.backup_path}`
+    : "safe default limits (cell protect 2.80 V, recover 2.90 V; pack 44.8 / 46.4 V; 2nd level 2.40 / 38.4 V; sleep 3.15 V), because no backup was found";
   const isConfirmed = await askSettingsConfirmation("Restore the normal limits?", [],
-    `Writes back the limits saved in ${rescueStatus.backup_path}, in reverse order, each read back.`, "Restore");
+    `Writes back ${source}, in reverse order, each read back.`, "Restore");
   if (!isConfirmed) return log("Restore cancelled.");
   setButtonBusy(rescueRestoreButton, true);
   try {

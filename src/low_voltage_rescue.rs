@@ -168,14 +168,69 @@ pub fn plan_rescue(lowest_cell_voltage_mv: u16, pack_voltage_mv: u32, old_infos:
     })
 }
 
+/// Safe under-voltage limits for this 16S LFP pack, used to restore when there is no backup.
+/// They are the COM7 pack's own values (the same as in the PBmsTools export example).
+pub const SAFE_DEFAULT_LIMITS: [(&str, f64); 17] = [
+    ("cell_under_voltage.alarm", 2.9),
+    ("cell_under_voltage.protect", 2.8),
+    ("cell_under_voltage.recover", 2.9),
+    ("cell_under_voltage.alarm_recover", 3.0),
+    ("pack_under_voltage.alarm", 46.4),
+    ("pack_under_voltage.protect", 44.8),
+    ("pack_under_voltage.recover", 46.4),
+    ("pack_under_voltage.alarm_recover", 48.0),
+    ("second_cell_under_voltage.alarm", 2.5),
+    ("second_cell_under_voltage.protect", 2.4),
+    ("second_cell_under_voltage.recover", 2.7),
+    ("second_cell_under_voltage.alarm_recover", 2.8),
+    ("second_pack_under_voltage.alarm", 40.0),
+    ("second_pack_under_voltage.protect", 38.4),
+    ("second_pack_under_voltage.recover", 43.2),
+    ("second_pack_under_voltage.alarm_recover", 44.8),
+    ("sleep.cell_voltage", 3.15),
+];
+
+pub fn safe_default_values() -> SettingValues {
+    SAFE_DEFAULT_LIMITS.iter().map(|(key, value)| (key.to_string(), *value)).collect()
+}
+
+fn safe_default_mv(key: &str) -> u32 {
+    SAFE_DEFAULT_LIMITS.iter().find(|(name, _)| *name == key).map_or(0, |(_, volts)| volts_to_millivolts(*volts) as u32)
+}
+
+/// Restoring the safe defaults is allowed once the pack is above their recover values.
+pub fn safe_default_restore_thresholds_mv() -> (u32, u32) {
+    (safe_default_mv("cell_under_voltage.recover"), safe_default_mv("pack_under_voltage.recover"))
+}
+
+/// The cell protect on the pack is below the safe default: the limits look lowered (by a rescue
+/// whose backup is gone, or by hand).
+pub fn is_below_safe_defaults(cell_under_voltage_protect_mv: u16) -> bool {
+    (cell_under_voltage_protect_mv as u32) < safe_default_mv("cell_under_voltage.protect")
+}
+
+fn restore_order() -> [&'static str; 5] {
+    let mut order = RESCUE_GROUP_KEYS;
+    order.reverse();
+    order
+}
+
 /// The writes that put `saved_infos` back over `current_infos`, in restore order (the reverse of
 /// the rescue). Our limit checks are skipped on purpose: these are the exact values the pack held.
 pub fn plan_restore(saved_infos: &BTreeMap<String, Vec<u8>>, current_infos: &BTreeMap<String, Vec<u8>>) -> Result<Vec<GroupChange>, String> {
     let saved_values = pace_settings::decode_all(&rescue_infos(saved_infos)?);
     let plan = pace_settings::plan_write(&rescue_infos(current_infos)?, &saved_values);
-    let mut restore_order = RESCUE_GROUP_KEYS;
-    restore_order.reverse();
-    Ok(sort_changes(plan.changes, &restore_order))
+    Ok(sort_changes(plan.changes, &restore_order()))
+}
+
+/// The writes that put the safe defaults over `current_infos`, in restore order; checked by our rules.
+pub fn plan_restore_safe_defaults(current_infos: &BTreeMap<String, Vec<u8>>) -> Result<Vec<GroupChange>, String> {
+    let plan = pace_settings::plan_write(&rescue_infos(current_infos)?, &safe_default_values());
+    if !plan.problems.is_empty() {
+        let messages: Vec<String> = plan.problems.iter().map(|problem| problem.message.clone()).collect();
+        return Err(format!("The safe defaults break our rules on this pack: {}", messages.join("; ")));
+    }
+    Ok(sort_changes(plan.changes, &restore_order()))
 }
 
 /// What the rescue saves before it writes: `backups/<SN>_rescue_<date>.json`.
@@ -375,6 +430,22 @@ mod tests {
         }
         apply_checking_every_step(&rescued, &restore);
         assert!(plan_restore(&original, &original).unwrap().is_empty());
+    }
+
+    #[test]
+    fn without_a_backup_the_safe_defaults_are_restored() {
+        let original = fixture_infos();
+        // The safe defaults are this pack's own values, so they change nothing on it…
+        assert!(plan_restore_safe_defaults(&original).unwrap().is_empty());
+        assert!(!is_below_safe_defaults(2800));
+        // …and undo a rescue in the same order as a backup would.
+        let plan = plan_rescue(2600, 41_600, &original).unwrap();
+        let rescued = apply_checking_every_step(&original, &plan.changes);
+        assert!(is_below_safe_defaults(2450));
+        let restore = plan_restore_safe_defaults(&rescued).unwrap();
+        assert_eq!(restore, plan_restore(&original, &rescued).unwrap());
+        apply_checking_every_step(&rescued, &restore);
+        assert_eq!(safe_default_restore_thresholds_mv(), (2900, 46_400));
     }
 
     #[test]

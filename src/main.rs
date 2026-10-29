@@ -626,6 +626,8 @@ struct RescuePreview {
 
 #[derive(serde::Serialize)]
 struct RescueStatus {
+    /// `false`: no backup, the restore writes the safe defaults.
+    has_backup: bool,
     backup_path: String,
     saved_at: String,
     restore_above_cell_voltage_mv: u32,
@@ -726,6 +728,19 @@ async fn run_low_voltage_rescue(app: AppHandle, utc_offset_minutes: i32) -> Resu
         if low_voltage_rescue::read_rescue_groups(&mut connection.link, battery.address)? != pending.old_infos {
             return Err("the limits changed since the rescue was worked out: nothing written".into());
         }
+        // First a copy of every setting on the pack, as a PBmsTools XML.
+        let settings = pace_settings::read_all_groups(&mut connection.link, battery.address);
+        if let Some(problem) = settings.problems.first() {
+            return Err(format!("could not copy the settings ({problem}): nothing written"));
+        }
+        let settings_copy = SettingsSnapshot {
+            port_name: battery.port_name.clone(),
+            address: battery.address,
+            serial_number: battery.serial_number.clone(),
+            infos: settings.infos,
+        };
+        let settings_path = save_settings_backup(&app, &settings_copy, "before_rescue", utc_offset_minutes)?;
+        let _ = app.emit("log", format!("Settings copied to {settings_path}"));
         let unix_seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64);
         let backup = RescueBackup::new(
             &pending.plan,
@@ -743,6 +758,7 @@ async fn run_low_voltage_rescue(app: AppHandle, utc_offset_minutes: i32) -> Resu
         let results =
             low_voltage_rescue::write_in_order(&mut connection.link, battery.address, &pending.plan.changes, |result| log_write_result(&app, result));
         let is_complete = is_every_write_good(&results, pending.plan.changes.len());
+        let _ = app.emit("cell-limits", live_data::read_cell_voltage_limits(&mut connection.link, battery.address).ok());
         // The first write failed and the read-back shows the pack unchanged: no rescue is active.
         let mut backup_path = backup_path;
         if let [first_result] = results.as_slice() {
@@ -759,19 +775,34 @@ async fn run_low_voltage_rescue(app: AppHandle, utc_offset_minutes: i32) -> Resu
     .map_err(|error| error.to_string())?
 }
 
-/// The rescue backup of the connected pack that still needs a restore (no serial I/O).
+/// What Restore will write back, with no serial I/O: the rescue backup of the connected pack, or,
+/// without one, the safe defaults when the cell protect the poll read is below them.
 #[tauri::command]
-fn get_rescue_status(app: AppHandle, state: State<AppState>) -> Option<RescueStatus> {
-    let (path, backup) = find_active_rescue_backup(&app, &connected_serial_number(&state)?)?;
+fn get_rescue_status(app: AppHandle, state: State<AppState>, cell_under_voltage_protect_mv: Option<u16>) -> Option<RescueStatus> {
+    if let Some((path, backup)) = find_active_rescue_backup(&app, &connected_serial_number(&state)?) {
+        return Some(RescueStatus {
+            has_backup: true,
+            backup_path: path.display().to_string(),
+            saved_at: backup.saved_at,
+            restore_above_cell_voltage_mv: backup.restore_above_cell_voltage_mv,
+            restore_above_pack_voltage_mv: backup.restore_above_pack_voltage_mv,
+        });
+    }
+    if !low_voltage_rescue::is_below_safe_defaults(cell_under_voltage_protect_mv?) {
+        return None;
+    }
+    let (cell_mv, pack_mv) = low_voltage_rescue::safe_default_restore_thresholds_mv();
     Some(RescueStatus {
-        backup_path: path.display().to_string(),
-        saved_at: backup.saved_at,
-        restore_above_cell_voltage_mv: backup.restore_above_cell_voltage_mv,
-        restore_above_pack_voltage_mv: backup.restore_above_pack_voltage_mv,
+        has_backup: false,
+        backup_path: String::new(),
+        saved_at: String::new(),
+        restore_above_cell_voltage_mv: cell_mv,
+        restore_above_pack_voltage_mv: pack_mv,
     })
 }
 
-/// Technician: once the pack is charged above the original recover values, WRITES the saved limits back.
+/// Technician: once the pack is charged above the recover values, WRITES the saved limits back,
+/// or the safe defaults when there is no backup.
 #[tauri::command]
 async fn restore_normal_limits(app: AppHandle) -> Result<LimitsWriteReport, String> {
     require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
@@ -779,33 +810,52 @@ async fn restore_normal_limits(app: AppHandle) -> Result<LimitsWriteReport, Stri
         let state = app.state::<AppState>();
         let mut connection = state.connection.lock().unwrap();
         let connection = running_connection(&mut connection)?;
-        let (path, backup) = find_active_rescue_backup(&app, &connection.battery.serial_number).ok_or("no rescue backup for this pack")?;
+        let backup = find_active_rescue_backup(&app, &connection.battery.serial_number);
+        let (restore_above_cell_mv, restore_above_pack_mv) = match &backup {
+            Some((_, backup)) => (backup.restore_above_cell_voltage_mv, backup.restore_above_pack_voltage_mv),
+            None => low_voltage_rescue::safe_default_restore_thresholds_mv(),
+        };
         let address = connection.battery.address;
         let live = live_data::read_live_data(&mut connection.link, address)?;
         let lowest_cell_mv = lowest_cell_voltage_mv(&live)?;
-        if !backup.is_restore_allowed(lowest_cell_mv, live.analog.pack_voltage_mv) {
+        if lowest_cell_mv as u32 <= restore_above_cell_mv || live.analog.pack_voltage_mv <= restore_above_pack_mv {
             return Err(format!(
                 "Charge first: the lowest cell must be above {:.3} V and the pack above {:.2} V (now {:.3} V, {:.2} V).",
-                backup.restore_above_cell_voltage_mv as f64 / 1000.0,
-                backup.restore_above_pack_voltage_mv as f64 / 1000.0,
+                restore_above_cell_mv as f64 / 1000.0,
+                restore_above_pack_mv as f64 / 1000.0,
                 lowest_cell_mv as f64 / 1000.0,
                 live.analog.pack_voltage_mv as f64 / 1000.0
             ));
         }
         let current_infos = low_voltage_rescue::read_rescue_groups(&mut connection.link, address)?;
-        let changes = low_voltage_rescue::plan_restore(&backup.original_infos()?, &current_infos)?;
-        let _ = app.emit("log", format!("Restoring the normal limits on {} from {}", describe_pack(connection), path.display()));
+        let changes = match &backup {
+            Some((path, backup)) => {
+                let _ = app.emit("log", format!("Restoring the saved limits on {} from {}", describe_pack(connection), path.display()));
+                low_voltage_rescue::plan_restore(&backup.original_infos()?, &current_infos)?
+            }
+            None => {
+                let _ = app.emit("log", format!("No rescue backup: restoring the safe default limits on {}", describe_pack(connection)));
+                low_voltage_rescue::plan_restore_safe_defaults(&current_infos)?
+            }
+        };
         let results = low_voltage_rescue::write_in_order(&mut connection.link, address, &changes, |result| log_write_result(&app, result));
         let is_complete = is_every_write_good(&results, changes.len());
-        let mut backup_path = path.display().to_string();
-        if is_complete {
-            // Renamed, so the banner no longer shows for this pack.
-            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().replace(".json", RESTORED_SUFFIX);
-            let restored_path = path.with_file_name(file_name);
-            if std::fs::rename(&path, &restored_path).is_ok() {
-                backup_path = restored_path.display().to_string();
+        let mut backup_path = String::new();
+        if let Some((path, _)) = &backup {
+            backup_path = path.display().to_string();
+            if is_complete {
+                // Renamed, so the banner no longer shows for this pack.
+                let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().replace(".json", RESTORED_SUFFIX);
+                let restored_path = path.with_file_name(file_name);
+                if std::fs::rename(path, &restored_path).is_ok() {
+                    backup_path = restored_path.display().to_string();
+                }
             }
+        }
+        if is_complete {
             let _ = app.emit("log", "Normal limits restored.");
+            // The cell grid colours and the banner check use the new limits.
+            let _ = app.emit("cell-limits", live_data::read_cell_voltage_limits(&mut connection.link, address).ok());
         }
         *state.settings_snapshot.lock().unwrap() = None;
         Ok(LimitsWriteReport { backup_path, results, is_complete })
