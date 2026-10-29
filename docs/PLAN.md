@@ -215,6 +215,13 @@ The protocol modules contain no Tauri types, so they can be tested with `cargo t
 2. Re-read the settings and compare them with the backup. Offer "Write the backup back" if anything changed. The PACE app saves calibration at 0x08003800, but this is a check anyway.
 3. A full log is saved to `logs/update_<SN>_<date>.txt`.
 
+**Battery test when this package is built** (needs the owner's OK on the day; the owner asked for it on 2026-10-29):
+
+1. COM7 pack (5 kWh, `P16S100A-52488`, SN 4060050264100191, RS232 converter) is on 1.70. Update it to `5kwh（OTA）-P21939V400-52488-1.69-TEST.bin` from `Downloads`: the OTA file, so the app must unwrap it itself (checks already pass, see above).
+2. Confirm C1 then reports 1.69 and the settings match the backup.
+3. Update back to 1.70 with the plain `P21939V400-52488-1.70.bin`, and confirm again.
+4. If the jump or upload fails, the pack is in the bootloader: use the Recovery tab with the 1.70 file.
+
 ### 9. Recovery tab
 
 - Same as today, but the port comes from the scanner (it already knows the pack is in the bootloader), and it uses the same file checks as package 8.
@@ -294,5 +301,5 @@ Notes: [protocol/can-protocol.md](protocol/can-protocol.md). On CAN the pack spe
   1. Write one setting and read it back.
   2. Low-voltage rescue, then restore.
   3. One calibration (RTC first, as it is harmless).
-  4. A firmware update with the same 1.70 file.
+  4. A firmware update: 1.70 → 1.69-TEST (OTA file, unwrapped by the app) → back to 1.70 (see package 8).
   5. Recovery.
