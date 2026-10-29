@@ -90,3 +90,17 @@ th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--bord
 #all-packs tbody tr.selected { background: var(--border); }
 
 .log { flex: 1; min-height: 120px; margin: 0; padding: 10px; overflow: auto; background: var(--log); color: var(--log-text); border-radius: 6px; font: 12px ui-monospace, Consolas, monospace; white-space: pre-wrap; }
+
+.settings-sections { display: flex; flex-direction: column; gap: 10px; }
+.settings-section-title { font-weight: 700; font-size: 15px; margin-top: 4px; }
+.settings-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 8px; align-items: start; }
+.settings-group.write-failed { border-color: var(--danger); }
+.settings-group.write-ok { border-color: var(--accent); }
+.settings-group table td { padding: 2px 6px; }
+.settings-group input[type=number] { width: 100px; }
+.settings-group .unit, .settings-group .pack-value { color: var(--muted); font-variant-numeric: tabular-nums; }
+.settings-group tr.changed input { border-color: var(--warning); background: color-mix(in srgb, var(--warning) 15%, var(--panel)); }
+.settings-group tr.invalid input { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 15%, var(--panel)); }
+.problem-list { margin: 0; padding: 0; list-style: none; color: var(--danger); display: flex; flex-direction: column; gap: 2px; }
+dialog.wide { width: 620px; }
+#settings-confirm-table td:nth-child(3) { font-weight: 700; }

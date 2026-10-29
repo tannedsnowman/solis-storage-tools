@@ -1,6 +1,7 @@
 //! PACE BMS repair: Tauri commands and events only. The protocol code is in the library.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -9,12 +10,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use pace_bms_repair::access_control::{AccessLevel, AccessSession, AccessStatus, PasswordStore};
 use pace_bms_repair::bootloader::{JobReporter, Repairer};
 use pace_bms_repair::live_data::{self, LiveData};
+use pace_bms_repair::pace_settings::{self, GroupDescription, GroupWriteResult, SettingValues, WritePlan};
+use pace_bms_repair::settings_xml::{self, ImportedSettings};
 use pace_bms_repair::port_scanner::{self, BatteryState, Connection, FoundBattery, PortCandidate};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const LAST_PORT_FILE: &str = "last_port.txt";
 const PASSWORDS_FILE: &str = "passwords.txt";
 const RECORDINGS_FOLDER: &str = "PACE BMS Repair";
+const BACKUPS_FOLDER: &str = "backups";
+/// The pack needs a moment after A4 before it answers again.
+const RESTORE_DEFAULTS_SETTLE_TIME: Duration = Duration::from_secs(1);
 /// The poll thread checks this often whether it should stop or the interval changed.
 const POLL_SLEEP_STEP: Duration = Duration::from_millis(50);
 
@@ -41,6 +47,14 @@ struct CsvRecording {
     has_header: bool,
 }
 
+/// The last settings read, and which pack it came from (a write needs a read of the same pack).
+struct SettingsSnapshot {
+    port_name: String,
+    address: u8,
+    serial_number: String,
+    infos: BTreeMap<String, Vec<u8>>,
+}
+
 /// The open battery port, and the other batteries a scan found until the user picks one.
 struct AppState {
     connection: Mutex<Option<Connection>>,
@@ -51,6 +65,9 @@ struct AppState {
     csv_recording: Mutex<Option<CsvRecording>>,
     password_store: Mutex<PasswordStore>,
     access_session: Mutex<AccessSession>,
+    settings_snapshot: Mutex<Option<SettingsSnapshot>>,
+    /// The last imported XML: exports keep its layout. `None`: the built-in example.
+    settings_xml_template: Mutex<Option<String>>,
 }
 
 impl Default for AppState {
@@ -63,6 +80,8 @@ impl Default for AppState {
             csv_recording: Mutex::default(),
             password_store: Mutex::default(),
             access_session: Mutex::default(),
+            settings_snapshot: Mutex::default(),
+            settings_xml_template: Mutex::default(),
         }
     }
 }
@@ -217,6 +236,7 @@ fn record_csv_row(app: &AppHandle, state: &AppState, live: &LiveData) {
 
 fn close_connections(app: &AppHandle, state: &AppState) {
     stop_polling(state);
+    *state.settings_snapshot.lock().unwrap() = None;
     state.unchosen_connections.lock().unwrap().clear();
     if state.connection.lock().unwrap().take().is_some() {
         let _ = app.emit("connection", None::<FoundBattery>);
@@ -378,6 +398,193 @@ fn change_password(app: AppHandle, state: State<AppState>, level: AccessLevel, n
     Ok(())
 }
 
+// --- Settings ---
+
+#[derive(serde::Serialize)]
+struct SettingsReadResult {
+    values: SettingValues,
+    /// Groups that did not answer.
+    problems: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct SettingsWriteReport {
+    backup_path: String,
+    results: Vec<GroupWriteResult>,
+    /// Every value after the write (read-back where there was one).
+    values: SettingValues,
+}
+
+/// `Documents\PACE BMS Repair\<sub_folder>`, created if needed.
+fn documents_folder(app: &AppHandle, sub_folder: &str) -> Result<std::path::PathBuf, String> {
+    let folder = app.path().document_dir().map_err(|error| error.to_string())?.join(RECORDINGS_FOLDER).join(sub_folder);
+    std::fs::create_dir_all(&folder).map_err(|error| format!("cannot create {}: {error}", folder.display()))?;
+    Ok(folder)
+}
+
+/// `<SN>_<label>_<YYYYMMDD_hhmmss>.xml`, local time.
+fn settings_file_name(serial_number: &str, label: &str, utc_offset_minutes: i32) -> String {
+    let unix_seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64);
+    let stamp: String = live_data::format_timestamp(unix_seconds, utc_offset_minutes)
+        .chars()
+        .filter_map(|character| match character {
+            '-' | ':' => None,
+            ' ' => Some('_'),
+            other => Some(other),
+        })
+        .collect();
+    let serial_number: String = serial_number.chars().filter(char::is_ascii_alphanumeric).collect();
+    let serial_number = if serial_number.is_empty() { "pack".to_string() } else { serial_number };
+    format!("{serial_number}_{label}_{stamp}.xml")
+}
+
+/// Saves the pack's settings as they were last read, before anything is written.
+fn save_settings_backup(app: &AppHandle, snapshot: &SettingsSnapshot, label: &str, utc_offset_minutes: i32) -> Result<String, String> {
+    let document = settings_xml::export_values(settings_xml::EXAMPLE_TEMPLATE, &pace_settings::decode_all(&snapshot.infos))
+        .map_err(|error| format!("backup not possible ({error})"))?;
+    let path = documents_folder(app, BACKUPS_FOLDER)?.join(settings_file_name(&snapshot.serial_number, label, utc_offset_minutes));
+    std::fs::write(&path, document).map_err(|error| format!("cannot save the backup {}: {error}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+/// The snapshot, if it was read from the pack that is connected now.
+fn current_snapshot<'a>(snapshot: &'a mut Option<SettingsSnapshot>, connection: &Connection) -> Result<&'a mut SettingsSnapshot, String> {
+    snapshot
+        .as_mut()
+        .filter(|snapshot| {
+            snapshot.port_name == connection.battery.port_name
+                && snapshot.address == connection.battery.address
+                && snapshot.serial_number == connection.battery.serial_number
+        })
+        .ok_or_else(|| "read the settings of this pack first".to_string())
+}
+
+#[tauri::command]
+fn get_settings_layout() -> Vec<GroupDescription> {
+    pace_settings::describe_groups()
+}
+
+/// Reads every settings group (read-only); polling pauses while the port is in use.
+#[tauri::command]
+async fn read_settings(app: AppHandle) -> Result<SettingsReadResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut connection = state.connection.lock().unwrap();
+        let connection = connection
+            .as_mut()
+            .filter(|connection| connection.battery.state == BatteryState::AppRunning)
+            .ok_or("not connected to a running pack")?;
+        let read = pace_settings::read_all_groups(&mut connection.link, connection.battery.address);
+        for problem in &read.problems {
+            let _ = app.emit("log", format!("Settings read: {problem}"));
+        }
+        let values = pace_settings::decode_all(&read.infos);
+        *state.settings_snapshot.lock().unwrap() = Some(SettingsSnapshot {
+            port_name: connection.battery.port_name.clone(),
+            address: connection.battery.address,
+            serial_number: connection.battery.serial_number.clone(),
+            infos: read.infos,
+        });
+        Ok(SettingsReadResult { values, problems: read.problems })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// What a write would send, and every problem that blocks it (our limits and ordering rules).
+#[tauri::command]
+fn check_settings(state: State<AppState>, values: SettingValues) -> Result<WritePlan, String> {
+    let snapshot = state.settings_snapshot.lock().unwrap();
+    let snapshot = snapshot.as_ref().ok_or("read the settings first")?;
+    Ok(pace_settings::plan_write(&snapshot.infos, &values))
+}
+
+/// Technician: saves a backup, WRITES the changed groups, then reads each one back.
+#[tauri::command]
+async fn write_settings(app: AppHandle, values: SettingValues, utc_offset_minutes: i32) -> Result<SettingsWriteReport, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut connection = state.connection.lock().unwrap();
+        let connection = connection.as_mut().ok_or("not connected")?;
+        let mut snapshot = state.settings_snapshot.lock().unwrap();
+        let snapshot = current_snapshot(&mut snapshot, connection)?;
+        let plan = pace_settings::plan_write(&snapshot.infos, &values);
+        if let Some(problem) = plan.problems.first() {
+            return Err(format!("not written: {}", problem.message));
+        }
+        if plan.changes.is_empty() {
+            return Err("nothing changed".into());
+        }
+        let backup_path = save_settings_backup(&app, snapshot, "settings", utc_offset_minutes)?;
+        let _ = app.emit("log", format!("Backup saved: {backup_path}"));
+        let address = connection.battery.address;
+        let mut results = Vec::new();
+        for change in &plan.changes {
+            let _ = app.emit("log", format!("Writing {} ({:02X})…", change.title, change.write_cid2));
+            let result = pace_settings::write_group(&mut connection.link, address, change);
+            let outcome = match (&result.problem, result.does_read_back_match) {
+                (None, true) => "written, read-back matches".to_string(),
+                (Some(problem), _) => problem.clone(),
+                (None, false) => "read-back differs".to_string(),
+            };
+            let _ = app.emit("log", format!("{}: {outcome}", change.title));
+            if let Some(info) = &result.read_back_info {
+                snapshot.infos.insert(change.group_key.clone(), info.clone());
+            }
+            results.push(result);
+        }
+        Ok(SettingsWriteReport { backup_path, results, values: pace_settings::decode_all(&snapshot.infos) })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Admin: saves a backup, WRITES A4 (factory defaults), then reads everything again.
+#[tauri::command]
+async fn restore_default_settings(app: AppHandle, utc_offset_minutes: i32) -> Result<SettingsReadResult, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut connection = state.connection.lock().unwrap();
+        let connection = connection.as_mut().ok_or("not connected")?;
+        let mut snapshot = state.settings_snapshot.lock().unwrap();
+        let snapshot = current_snapshot(&mut snapshot, connection)?;
+        let backup_path = save_settings_backup(&app, snapshot, "before_defaults", utc_offset_minutes)?;
+        let _ = app.emit("log", format!("Backup saved: {backup_path}"));
+        let address = connection.battery.address;
+        pace_settings::restore_defaults(&mut connection.link, address)?;
+        let _ = app.emit("log", "Factory defaults restored (A4). Reading the settings again…");
+        std::thread::sleep(RESTORE_DEFAULTS_SETTLE_TIME);
+        let read = pace_settings::read_all_groups(&mut connection.link, address);
+        let values = pace_settings::decode_all(&read.infos);
+        snapshot.infos = read.infos;
+        Ok(SettingsReadResult { values, problems: read.problems })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Saves `values` as a PBmsTools XML in `Documents\PACE BMS Repair`; returns the path.
+#[tauri::command]
+fn export_settings_xml(app: AppHandle, state: State<AppState>, values: SettingValues, utc_offset_minutes: i32) -> Result<String, String> {
+    let template = state.settings_xml_template.lock().unwrap().clone();
+    let document = settings_xml::export_values(template.as_deref().unwrap_or(settings_xml::EXAMPLE_TEMPLATE), &values)?;
+    let serial_number =
+        state.connection.lock().unwrap().as_ref().map(|connection| connection.battery.serial_number.clone()).unwrap_or_default();
+    let path = documents_folder(&app, "")?.join(settings_file_name(&serial_number, "settings", utc_offset_minutes));
+    std::fs::write(&path, document).map_err(|error| format!("cannot save {}: {error}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+/// Reads the values from a PBmsTools XML. Nothing is written to the pack.
+#[tauri::command]
+fn import_settings_xml(state: State<AppState>, document: String) -> Result<ImportedSettings, String> {
+    let imported = settings_xml::import_values(&document)?;
+    *state.settings_xml_template.lock().unwrap() = Some(document);
+    Ok(imported)
+}
+
 #[tauri::command]
 async fn repair(app: AppHandle, port_name: String, image: Vec<u8>) -> Result<bool, String> {
     require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
@@ -415,6 +622,13 @@ fn main() {
             lock,
             record_activity,
             change_password,
+            get_settings_layout,
+            read_settings,
+            check_settings,
+            write_settings,
+            restore_default_settings,
+            export_settings_xml,
+            import_settings_xml,
             repair
         ])
         .run(tauri::generate_context!())

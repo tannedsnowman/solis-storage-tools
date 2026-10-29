@@ -43,6 +43,7 @@
 
   <nav class="tabs">
     <button class="tab active" data-tab="live">Live</button>
+    <button class="tab" data-tab="settings">Settings</button>
     <button class="tab" data-tab="recovery">Recovery</button>
     <button class="tab" data-tab="log">Log</button>
   </nav>
@@ -107,6 +108,21 @@
     </div>
   </section>
 
+  <section id="tab-settings" class="tab-page" hidden>
+    <div class="row">
+      <button id="settings-read" class="primary">Read all</button>
+      <button id="settings-write" data-access="technician">Write changes</button>
+      <button id="settings-export">Export XML</button>
+      <button id="settings-import">Import XML</button>
+      <input id="settings-import-file" type="file" accept=".xml" hidden>
+      <span class="spacer"></span>
+      <button id="settings-restore-defaults" data-access="admin">Restore defaults</button>
+    </div>
+    <div id="settings-status" class="identity">Connect to a battery, then press Read all.</div>
+    <ul id="settings-problems" class="problem-list"></ul>
+    <div id="settings-sections" class="settings-sections"></div>
+  </section>
+
   <section id="tab-recovery" class="tab-page" hidden>
     <div class="row"><label for="port">Recovery port</label><select id="port"></select></div>
     <div class="row"><label for="file">App file (.bin)</label><input id="file" type="file" accept=".bin"></div>
@@ -118,6 +134,23 @@
   <section id="tab-log" class="tab-page" hidden>
     <pre id="log" class="log"></pre>
   </section>
+  <dialog id="settings-confirm-dialog" class="wide">
+    <form id="settings-confirm-form" method="dialog" class="dialog-form">
+      <strong id="settings-confirm-title"></strong>
+      <span id="settings-confirm-battery" class="identity"></span>
+      <table id="settings-confirm-table">
+        <thead><tr><th>Setting</th><th>Now</th><th>New</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <span id="settings-confirm-note" class="identity"></span>
+      <div class="row">
+        <span class="spacer"></span>
+        <button type="button" id="settings-confirm-cancel">Cancel</button>
+        <button type="submit" id="settings-confirm-submit" class="primary" value="confirm"></button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="unlock-dialog">
     <form id="unlock-form" method="dialog" class="dialog-form">
       <strong>Unlock</strong>

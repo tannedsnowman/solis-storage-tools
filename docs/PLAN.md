@@ -125,6 +125,8 @@ The protocol modules contain no Tauri types, so they can be tested with `cargo t
 
 ### 5. Settings tab
 
+**Status: Done 2026-10-29.** `src/pace_settings.rs` (19 groups, byte map, our limits, ordering rules, write plan) and `src/settings_xml.rs` (import/export; a small tag scanner instead of `quick-xml`), 24 new unit tests: every fixture decodes to the export values, re-encodes to the same bytes, and the example XML round-trips byte-for-byte. `cargo run --example settings -- COM7` reads all 19 groups (1.8 s), passes our checks, and exports a file identical to the example. **No write has been sent yet**: writing a group, the read-back, Restore defaults (A4) and the Settings tab by hand still need a battery test with the owner's OK.
+
 - **Read all**: read every group and show it in the same groups as PbmsTools (Voltage, Current, Temperature, Balancing/Sleep, Second level, Other), with units.
 - **Edit and validate**: each field is range-checked with **our own limits**, never the ones in an imported file. Ordering rules, checked both on entry and before writing:
   - For under-voltage: protect < recover ≤ alarm-recover, and alarm ≥ protect.

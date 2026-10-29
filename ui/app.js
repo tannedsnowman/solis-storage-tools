@@ -55,6 +55,7 @@ function showConnection(battery) {
     || connectedBattery.serial_number !== battery.serial_number || connectedBattery.address !== battery.address);
   connectedBattery = battery;
   if (isNewBattery) resetLiveView();
+  if (isNewBattery || !battery) resetSettingsView();
   showLiveAvailability();
   const isConnected = battery !== null;
   connectButton.hidden = isConnected;
@@ -542,6 +543,321 @@ csvRecordButton.onclick = async () => {
     log("Error: " + error);
   }
 };
+
+// --- Settings tab ---
+
+const SETTING_SECTION_TITLES = {
+  Voltage: "Voltage", Current: "Current", Temperature: "Temperature",
+  BalancingSleep: "Balancing / sleep", SecondLevel: "Second level", Other: "Other",
+};
+const SETTINGS_CHECK_DELAY_MS = 300;
+const settingsStatus = element("settings-status");
+const settingsProblemList = element("settings-problems");
+const settingsSections = element("settings-sections");
+const settingsConfirmDialog = element("settings-confirm-dialog");
+const settingsReadButton = element("settings-read");
+const settingsWriteButton = element("settings-write");
+const settingsRestoreButton = element("settings-restore-defaults");
+const settingsImportFile = element("settings-import-file");
+
+let settingsLayout = [];
+/** Field key → value last read from the pack (null until read). */
+let packSettings = null;
+/** Field key → { row, input, packCell, field, isWritable }. */
+const settingInputs = new Map();
+let settingsCheckTimer = null;
+
+function formatSetting(field, value) {
+  if (value === undefined || value === null) return "–";
+  if (field.is_flag) return value ? "on" : "off";
+  return Number(value).toFixed(field.decimals);
+}
+
+function renderSettingsLayout() {
+  settingsSections.innerHTML = "";
+  settingInputs.clear();
+  for (const [section, title] of Object.entries(SETTING_SECTION_TITLES)) {
+    const groups = settingsLayout.filter(group => group.section === section);
+    if (groups.length === 0) continue;
+    const heading = document.createElement("div");
+    heading.className = "settings-section-title";
+    heading.textContent = title;
+    const grid = document.createElement("div");
+    grid.className = "settings-groups";
+    for (const group of groups) {
+      const panel = document.createElement("div");
+      panel.className = "panel settings-group";
+      panel.dataset.group = group.key;
+      const panelTitle = document.createElement("div");
+      panelTitle.className = "panel-title";
+      panelTitle.textContent = group.title;
+      const table = document.createElement("table");
+      const body = table.createTBody();
+      for (const field of group.fields) {
+        const row = body.insertRow();
+        const input = document.createElement("input");
+        if (field.is_flag) {
+          input.type = "checkbox";
+        } else {
+          input.type = "number";
+          input.step = 10 ** -field.decimals;
+          input.title = `Allowed: ${field.minimum} to ${field.maximum} ${field.unit}`;
+        }
+        input.disabled = true;
+        input.oninput = scheduleSettingsCheck;
+        row.insertCell().textContent = field.label;
+        const inputCell = row.insertCell();
+        const unit = document.createElement("span");
+        unit.className = "unit";
+        unit.textContent = " " + field.unit;
+        inputCell.append(input, unit);
+        const packCell = row.insertCell();
+        packCell.className = "pack-value";
+        packCell.title = "Value on the pack";
+        settingInputs.set(field.key, { row, input, packCell, field, isWritable: group.is_writable });
+      }
+      panel.append(panelTitle, table);
+      grid.appendChild(panel);
+    }
+    settingsSections.append(heading, grid);
+  }
+}
+
+/** Puts `values` in the form (only the keys it has). */
+function fillSettingsForm(values, shouldSkipReadOnly = false) {
+  for (const [key, value] of Object.entries(values)) {
+    const entry = settingInputs.get(key);
+    if (!entry || (shouldSkipReadOnly && !entry.isWritable)) continue;
+    if (entry.field.is_flag) entry.input.checked = value !== 0;
+    else entry.input.value = Number(value).toFixed(entry.field.decimals);
+  }
+  for (const entry of settingInputs.values()) entry.input.disabled = !entry.isWritable;
+}
+
+function showPackSettings(values) {
+  packSettings = values;
+  for (const [key, entry] of settingInputs) entry.packCell.textContent = key in values ? formatSetting(entry.field, values[key]) : "not read";
+}
+
+/** The form as field key → number; blank number fields are listed separately. */
+function readSettingsForm() {
+  const values = {};
+  const blankKeys = [];
+  for (const [key, entry] of settingInputs) {
+    if (entry.input.disabled && !entry.isWritable && packSettings && key in packSettings) {
+      values[key] = packSettings[key];
+    } else if (entry.field.is_flag) {
+      values[key] = entry.input.checked ? 1 : 0;
+    } else if (entry.input.value === "" || !Number.isFinite(Number(entry.input.value))) {
+      if (!entry.input.disabled) blankKeys.push(key);
+    } else {
+      values[key] = Number(entry.input.value);
+    }
+  }
+  return { values, blankKeys };
+}
+
+function showSettingsCheck(plan, blankKeys) {
+  const problemKeys = new Set(blankKeys);
+  settingsProblemList.innerHTML = "";
+  const messages = blankKeys.map(key => `${settingInputs.get(key).field.label}: enter a number`);
+  for (const problem of plan?.problems ?? []) {
+    for (const key of problem.field_keys) problemKeys.add(key);
+    messages.push(problem.message);
+  }
+  for (const message of messages) {
+    const item = document.createElement("li");
+    item.textContent = message;
+    settingsProblemList.appendChild(item);
+  }
+  const { values } = readSettingsForm();
+  for (const [key, entry] of settingInputs) {
+    const isChanged = packSettings !== null && key in values && key in packSettings
+      && Math.abs(values[key] - packSettings[key]) > 1e-9;
+    entry.row.classList.toggle("changed", isChanged);
+    entry.row.classList.toggle("invalid", problemKeys.has(key));
+  }
+  if (plan) {
+    const changedCount = plan.changes.length;
+    settingsStatus.textContent = changedCount === 0 ? "No changes." : `${changedCount} group(s) changed, not written yet.`;
+  }
+}
+
+async function checkSettings() {
+  const { values, blankKeys } = readSettingsForm();
+  if (packSettings === null) return showSettingsCheck(null, blankKeys);
+  try {
+    const plan = await invoke("check_settings", { values });
+    showSettingsCheck(plan, blankKeys);
+    return { plan, values, blankKeys };
+  } catch (error) {
+    settingsStatus.textContent = String(error);
+  }
+}
+
+function scheduleSettingsCheck() {
+  clearTimeout(settingsCheckTimer);
+  settingsCheckTimer = setTimeout(checkSettings, SETTINGS_CHECK_DELAY_MS);
+}
+
+function resetSettingsView() {
+  packSettings = null;
+  for (const entry of settingInputs.values()) {
+    entry.input.value = "";
+    entry.input.checked = false;
+    entry.input.disabled = true;
+    entry.packCell.textContent = "";
+    entry.row.classList.remove("changed", "invalid");
+  }
+  for (const panel of settingsSections.querySelectorAll(".settings-group")) panel.classList.remove("write-ok", "write-failed");
+  settingsProblemList.innerHTML = "";
+  settingsStatus.textContent = connectedBattery ? "Press Read all." : "Connect to a battery, then press Read all.";
+}
+
+function describeBattery(battery) {
+  return [battery.model, battery.serial_number && "SN " + battery.serial_number, battery.port_name, "ADR " + battery.address]
+    .filter(Boolean).join(" · ");
+}
+
+/** Shows the confirm dialog; resolves true if the user pressed the action button. */
+function askSettingsConfirmation(title, rows, note, submitLabel) {
+  element("settings-confirm-title").textContent = title;
+  element("settings-confirm-battery").textContent = "Battery: " + describeBattery(connectedBattery);
+  element("settings-confirm-note").textContent = note;
+  element("settings-confirm-submit").textContent = submitLabel;
+  const table = element("settings-confirm-table");
+  table.hidden = rows.length === 0;
+  const body = table.querySelector("tbody");
+  body.innerHTML = "";
+  for (const columns of rows) {
+    const row = body.insertRow();
+    for (const column of columns) row.insertCell().textContent = column;
+  }
+  settingsConfirmDialog.returnValue = "";
+  settingsConfirmDialog.showModal();
+  return new Promise(resolve => {
+    settingsConfirmDialog.onclose = () => resolve(settingsConfirmDialog.returnValue === "confirm");
+  });
+}
+
+element("settings-confirm-cancel").onclick = () => settingsConfirmDialog.close();
+
+function utcOffsetMinutes() {
+  return -new Date().getTimezoneOffset();
+}
+
+settingsReadButton.onclick = async () => {
+  if (connectedBattery?.state !== "AppRunning") return log("Connect to a running pack first.");
+  setButtonBusy(settingsReadButton, true);
+  settingsStatus.textContent = "Reading…";
+  try {
+    const result = await invoke("read_settings");
+    for (const panel of settingsSections.querySelectorAll(".settings-group")) panel.classList.remove("write-ok", "write-failed");
+    showPackSettings(result.values);
+    fillSettingsForm(result.values);
+    await checkSettings();
+    settingsStatus.textContent = `Read at ${new Date().toLocaleTimeString()}` +
+      (result.problems.length ? `; ${result.problems.length} group(s) did not answer (see Log).` : ".");
+    log(`Settings read from ${describeBattery(connectedBattery)}.`);
+  } catch (error) {
+    settingsStatus.textContent = String(error);
+    log("Error: " + error);
+  }
+  setButtonBusy(settingsReadButton, false);
+};
+
+settingsWriteButton.onclick = async () => {
+  if (packSettings === null) return log("Read the settings first.");
+  const checked = await checkSettings();
+  if (!checked) return;
+  const { plan, values, blankKeys } = checked;
+  if (blankKeys.length || plan.problems.length) return log("Not written: fix the red fields first.");
+  if (plan.changes.length === 0) return log("Nothing changed, nothing to write.");
+  const rows = plan.changes.flatMap(change => change.field_changes.map(fieldChange => {
+    const field = settingInputs.get(fieldChange.key).field;
+    const unit = field.unit ? " " + field.unit : "";
+    return [`${change.title}: ${fieldChange.label}`, formatSetting(field, fieldChange.old_value) + unit, formatSetting(field, fieldChange.new_value) + unit];
+  }));
+  const isConfirmed = await askSettingsConfirmation(
+    `Write ${plan.changes.length} group(s) to the battery?`, rows,
+    "A backup of the settings on the pack is saved first. Each group is read back after writing.", "Write to battery");
+  if (!isConfirmed) return log("Write cancelled.");
+  setButtonBusy(settingsWriteButton, true);
+  settingsStatus.textContent = "Writing…";
+  try {
+    const report = await invoke("write_settings", { values, utcOffsetMinutes: utcOffsetMinutes() });
+    const failed = report.results.filter(result => result.problem || !result.does_read_back_match);
+    for (const result of report.results) {
+      const panel = settingsSections.querySelector(`[data-group="${result.group_key}"]`);
+      panel?.classList.toggle("write-ok", !failed.includes(result));
+      panel?.classList.toggle("write-failed", failed.includes(result));
+    }
+    showPackSettings(report.values);
+    await checkSettings();
+    settingsStatus.textContent = failed.length
+      ? `${failed.length} of ${report.results.length} group(s) failed (red). Backup: ${report.backup_path}`
+      : `All ${report.results.length} group(s) written and read back. Backup: ${report.backup_path}`;
+  } catch (error) {
+    settingsStatus.textContent = String(error);
+    log("Error: " + error);
+  }
+  setButtonBusy(settingsWriteButton, false);
+};
+
+element("settings-export").onclick = async () => {
+  const { values, blankKeys } = readSettingsForm();
+  if (blankKeys.length || Object.keys(values).length === 0) return log("Read or import the settings before exporting.");
+  try {
+    const path = await invoke("export_settings_xml", { values, utcOffsetMinutes: utcOffsetMinutes() });
+    log(`Settings exported: ${path}`);
+  } catch (error) {
+    log("Export failed: " + error);
+  }
+};
+
+element("settings-import").onclick = () => settingsImportFile.click();
+
+settingsImportFile.onchange = async () => {
+  const file = settingsImportFile.files[0];
+  settingsImportFile.value = "";
+  if (!file) return;
+  try {
+    const imported = await invoke("import_settings_xml", { document: await file.text() });
+    fillSettingsForm(imported.values, packSettings !== null);
+    await checkSettings();
+    const changedCount = settingsSections.querySelectorAll("tr.changed").length;
+    log(`Imported ${file.name}: ${changedCount} value(s) differ from the pack` +
+      (imported.missing_field_keys.length ? `, ${imported.missing_field_keys.length} not in the file` : "") +
+      ". Nothing is written until you press Write changes.");
+    if (packSettings === null) settingsStatus.textContent = "Imported. Read the pack's settings before writing.";
+  } catch (error) {
+    log("Import failed: " + error);
+  }
+};
+
+settingsRestoreButton.onclick = async () => {
+  if (packSettings === null) return log("Read the settings first (they are saved as a backup before the restore).");
+  const isConfirmed = await askSettingsConfirmation("Restore the factory default settings?", [],
+    "Every setting on the pack is replaced by the PACE defaults (A4). A backup is saved first.", "Restore defaults");
+  if (!isConfirmed) return log("Restore defaults cancelled.");
+  setButtonBusy(settingsRestoreButton, true);
+  try {
+    const result = await invoke("restore_default_settings", { utcOffsetMinutes: utcOffsetMinutes() });
+    showPackSettings(result.values);
+    fillSettingsForm(result.values);
+    await checkSettings();
+    settingsStatus.textContent = "Factory defaults restored and read back.";
+  } catch (error) {
+    settingsStatus.textContent = String(error);
+    log("Error: " + error);
+  }
+  setButtonBusy(settingsRestoreButton, false);
+};
+
+invoke("get_settings_layout").then(layout => {
+  settingsLayout = layout;
+  renderSettingsLayout();
+});
 
 // --- Padlock: one unlock for the whole app ---
 

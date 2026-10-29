@@ -57,6 +57,14 @@ Each group is **one frame** holding its thresholds, enable flag and delays.
 
 Related: cut-off voltage (line 504) and `CellSleepVoltage` (line 655).
 
+**Checked on our pack (2026-10-29)**, full byte map in `src/pace_settings.rs`:
+
+- Every write INFO has the same layout and length as the read reply, so a write is "the last read with values patched".
+- Delays: one byte × 100 ms; protect-recover delays one byte × 0.5 s; short-circuit E5 one byte × 25 µs; temperatures u16 (°C + 273) × 10.
+- DB (discharge over-current) holds the currents **negative** (FF92 = −110 A). PBmsTools reads them with `Math.Abs` but writes them positive. We write back with the sign the pack used; check on the first write test.
+- 0x34 (cell failure, 12 bytes) and 0x35 (temperature difference, 4 bytes) are read-only: PBmsTools has no set command for them.
+- DD/DF/E7 (25 bytes) hold two sides: cells charge/discharge high, charge/discharge low; E7 is ambient low first, then high.
+
 ## 2. XML format
 
 `ExportConfigFile.cs` is a plain XmlSerializer dump of four sections:
