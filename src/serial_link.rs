@@ -20,6 +20,12 @@ impl SerialLink {
         Ok(Self { port_name: port_name.to_string(), baud_rate, port })
     }
 
+    pub fn set_baud_rate(&mut self, baud_rate: u32) -> Result<(), String> {
+        self.port.set_baud_rate(baud_rate).map_err(|error| format!("set {} to {baud_rate} baud: {error}", self.port_name))?;
+        self.baud_rate = baud_rate;
+        Ok(())
+    }
+
     pub fn clear_input(&mut self) {
         let _ = self.port.clear(serialport::ClearBuffer::Input);
     }

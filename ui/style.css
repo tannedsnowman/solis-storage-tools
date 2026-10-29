@@ -1,0 +1,30 @@
+:root { --background: #f4f6f5; --panel: #ffffff; --text: #1d2420; --muted: #5d6a63; --accent: #228b54; --warning: #b7791f; --border: #d5dcd8; --log: #0f1512; --log-text: #c9e8d6; }
+@media (prefers-color-scheme: dark) {
+  :root { --background: #131816; --panel: #1b221f; --text: #e4ebe7; --muted: #93a29a; --border: #2c3631; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; background: var(--background); color: var(--text); font: 14px system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; gap: 10px; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+label { width: 110px; color: var(--muted); }
+select, input { padding: 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); }
+select, input[type=file] { flex: 1; }
+input[type=number] { width: 70px; }
+button { padding: 7px 14px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+.primary { background: var(--accent); color: #fff; border: none; font-weight: 600; }
+#repair { padding: 10px; }
+.top-bar { padding: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; gap: 8px; }
+.chip { padding: 4px 10px; border-radius: 999px; background: var(--border); color: var(--muted); font-weight: 600; }
+.chip.connected { background: var(--accent); color: #fff; }
+.chip.bootloader { background: var(--warning); color: #fff; }
+.identity { color: var(--muted); }
+#scan-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
+#scan-list li { display: flex; gap: 8px; align-items: center; }
+#scan-list .port { width: 70px; font-weight: 600; }
+#scan-list .found { color: var(--accent); font-weight: 600; }
+#scan-list .missing { color: var(--muted); }
+details summary { cursor: pointer; color: var(--muted); }
+details .row { margin-top: 6px; }
+[hidden] { display: none !important; }
+progress { width: 100%; height: 14px; accent-color: var(--accent); }
+#log { flex: 1; margin: 0; padding: 10px; overflow: auto; background: var(--log); color: var(--log-text); border-radius: 6px; font: 12px ui-monospace, Consolas, monospace; white-space: pre-wrap; }

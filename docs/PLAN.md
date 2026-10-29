@@ -66,6 +66,8 @@ The protocol modules contain no Tauri types, so they can be tested with `cargo t
 
 ### 2. Auto-connect (`port_scanner.rs`)
 
+**Status: Done 2026-10-29.** `cargo run --example scan` on this PC finds the COM7 pack in 0.6 s (9600, RS232, `P16S100A-52488-1.70`, SN 4060050264100191); COM3 is skipped and the hung COM4 is dropped at the 5 s limit. 0x42 parser and plausibility checks are unit-tested on the fixtures. Not yet tested: the UI buttons by hand, RS485 address scan, two batteries at once, and finding a pack in the bootloader. CAN adapters wait for package 10.
+
 - **One Connect button, no port picking.** It tries **every** interface on the PC at once: USB-serial, RS485 sticks, Bluetooth COM ports, virtual ports, and CAN adapters (package 10).
 - **It only connects when good battery data comes back**:
   - The reply must have a valid frame and checksum.

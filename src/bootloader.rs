@@ -44,7 +44,7 @@ pub fn build_frame(command: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// Returns the reply status if `buffer` holds a complete `AA 55` frame (last data byte; no data = OK).
-fn reply_status(buffer: &[u8]) -> Option<u8> {
+pub fn reply_status(buffer: &[u8]) -> Option<u8> {
     let start = buffer.windows(2).position(|pair| pair == [0xAA, 0x55])?;
     let length = *buffer.get(start + 3)? as usize;
     if buffer.len() < start + 5 + length {
