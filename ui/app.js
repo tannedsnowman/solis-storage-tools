@@ -13,12 +13,24 @@ const portSelect = element("port");
 const fileInput = element("file");
 const repairButton = element("repair");
 const progressBar = element("progress");
-const logBox = element("log");
+const logBoxes = [element("log"), element("recovery-log")];
 
 function log(text) {
-  logBox.textContent += new Date().toLocaleTimeString() + " " + text + "\n";
-  logBox.scrollTop = logBox.scrollHeight;
+  for (const logBox of logBoxes) {
+    logBox.textContent += new Date().toLocaleTimeString() + " " + text + "\n";
+    logBox.scrollTop = logBox.scrollHeight;
+  }
 }
+
+// --- Tabs ---
+
+function showTab(name) {
+  for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.tab === name);
+  for (const page of document.querySelectorAll(".tab-page")) page.hidden = page.id !== "tab-" + name;
+  if (name === "live") drawChart();
+}
+
+for (const tab of document.querySelectorAll(".tab")) tab.onclick = () => showTab(tab.dataset.tab);
 
 function describePort(port) {
   return port.description ? `${port.port_name} - ${port.description}` : port.port_name;
@@ -36,7 +48,14 @@ async function refreshPorts() {
 
 // --- Connection chip ---
 
+let connectedBattery = null;
+
 function showConnection(battery) {
+  const isNewBattery = battery && (!connectedBattery || connectedBattery.port_name !== battery.port_name
+    || connectedBattery.serial_number !== battery.serial_number || connectedBattery.address !== battery.address);
+  connectedBattery = battery;
+  if (isNewBattery) resetLiveView();
+  showLiveAvailability();
   const isConnected = battery !== null;
   connectButton.hidden = isConnected;
   disconnectButton.hidden = !isConnected;
@@ -155,12 +174,388 @@ element("manual-connect").onclick = async () => {
 
 rs485AddressSelect.onchange = () => invoke("select_address", { address: Number(rs485AddressSelect.value) });
 
+// --- Poll speed ---
+
+const pollIntervalSelect = element("poll-interval");
+const pollIntervalCustom = element("poll-interval-custom");
+
+async function applyPollInterval() {
+  const isCustom = pollIntervalSelect.value === "custom";
+  pollIntervalCustom.hidden = !isCustom;
+  const interval_ms = isCustom ? Math.round(Number(pollIntervalCustom.value) * 1000) : Number(pollIntervalSelect.value);
+  if (!interval_ms) return;
+  const appliedInterval_ms = await invoke("set_poll_interval", { intervalMs: interval_ms });
+  if (isCustom) pollIntervalCustom.value = appliedInterval_ms / 1000;
+}
+
+pollIntervalSelect.onchange = applyPollInterval;
+pollIntervalCustom.onchange = applyPollInterval;
+
+// --- Live tab ---
+
+const CHART_HISTORY_SECONDS = 7200;
+const liveEmpty = element("live-empty");
+const liveContent = element("live-content");
+const liveFreshness = element("live-freshness");
+const cellGrid = element("cell-grid");
+const chartCanvas = element("chart");
+const chartWindowSelect = element("chart-window");
+const allPacksPanel = element("all-packs-panel");
+const allPacksBody = element("all-packs").querySelector("tbody");
+const csvNameInput = element("csv-name");
+const csvRecordButton = element("csv-record");
+
+let cellLimits = null;
+let lastLiveData = null;
+let lastGoodPollTime = null;
+let chartSamples = [];
+/** Alarm text → { severity, startedAt, clearedAt }, this session only. */
+let alarmHistory = new Map();
+/** RS485: address → last LiveData. */
+let allPacks = new Map();
+let csvRecordingPath = null;
+
+function resetLiveView() {
+  lastLiveData = null;
+  lastGoodPollTime = null;
+  chartSamples = [];
+  alarmHistory = new Map();
+  allPacks = new Map();
+  cellLimits = null;
+}
+
+function showLiveAvailability() {
+  const isLive = connectedBattery !== null && connectedBattery.state === "AppRunning";
+  liveEmpty.hidden = isLive || lastLiveData !== null;
+  liveContent.hidden = !liveEmpty.hidden;
+  if (!connectedBattery) liveFreshness.className = "identity stale";
+  if (!connectedBattery && lastLiveData) liveFreshness.textContent = "Disconnected. Last data " + lastGoodPollTime.toLocaleTimeString();
+  if (connectedBattery?.state === "InBootloader") liveEmpty.textContent = "The pack is in the bootloader. Use the Recovery tab.";
+  else liveEmpty.textContent = "Connect to a battery to see live data.";
+  if (!csvNameInput.value) csvNameInput.value = defaultCsvName();
+}
+
+function formatDuration(minutes) {
+  if (minutes === null || minutes === undefined) return "–";
+  const hours = Math.floor(minutes / 60);
+  return hours > 0 ? `${hours} h ${minutes % 60} min` : `${minutes} min`;
+}
+
+function temperatureName(index, count) {
+  if (count >= 3 && index === count - 2) return "MOSFET";
+  if (count >= 3 && index === count - 1) return "Ambient";
+  return "Cell T" + (index + 1);
+}
+
+/** Where a cell sits: "beyond-low", "near-low", "", "near-high" or "beyond-high", from the D1/D3 limits. */
+function cellLimitClass(voltage_mV) {
+  if (!cellLimits) return "";
+  const { under_voltage, over_voltage } = cellLimits;
+  if (voltage_mV <= under_voltage.protect_mv) return "beyond-low";
+  if (voltage_mV <= under_voltage.alarm_mv) return "near-low";
+  if (voltage_mV >= over_voltage.protect_mv) return "beyond-high";
+  if (voltage_mV >= over_voltage.alarm_mv) return "near-high";
+  return "";
+}
+
+/** 0–100: the cell's place between under-voltage and over-voltage protect (or 2.5–3.65 V if unknown). */
+function cellBarPercent(voltage_mV) {
+  const low_mV = cellLimits ? cellLimits.under_voltage.protect_mv : 2500;
+  const high_mV = cellLimits ? cellLimits.over_voltage.protect_mv : 3650;
+  return Math.max(0, Math.min(100, (voltage_mV - low_mV) / (high_mV - low_mV) * 100));
+}
+
+function renderTiles(live) {
+  const analog = live.analog;
+  const current_A = analog.current_ma / 1000;
+  element("tile-soc").textContent = analog.state_of_charge_percent ?? "–";
+  element("tile-soc").textContent += " %";
+  element("tile-voltage").textContent = (analog.pack_voltage_mv / 1000).toFixed(2) + " V";
+  const currentTile = element("tile-current");
+  currentTile.textContent = (current_A > 0 ? "+" : "") + current_A.toFixed(2) + " A";
+  currentTile.className = "tile-value " + (current_A > 0 ? "charging" : current_A < 0 ? "discharging" : "");
+  element("tile-current-direction").textContent = current_A > 0 ? "charging" : current_A < 0 ? "discharging" : "idle";
+  element("tile-power").textContent = Math.round(live.power_w) + " W";
+  element("tile-capacity").textContent = `${(analog.remaining_capacity_mah / 1000).toFixed(1)} / ${(analog.full_capacity_mah / 1000).toFixed(1)} Ah`;
+  element("tile-soh").textContent = analog.state_of_health_percent === null ? "–" : analog.state_of_health_percent + " %";
+  element("tile-cycles").textContent = analog.cycle_count;
+  const isCharging = live.minutes_to_full !== null;
+  element("tile-time-label").textContent = isCharging ? "Time to full" : "Time to empty";
+  element("tile-time").textContent = formatDuration(isCharging ? live.minutes_to_full : live.minutes_to_empty);
+}
+
+function renderStatusBar(live) {
+  const statusBar = element("status-bar");
+  statusBar.innerHTML = "";
+  const status = live.status;
+  if (!status) {
+    statusBar.textContent = "Status: no 0x44 reply this round.";
+    return;
+  }
+  const items = [
+    ["Charge MOSFET", status.is_charge_mosfet_on, true],
+    ["Discharge MOSFET", status.is_discharge_mosfet_on, true],
+    ["Current limit", status.is_current_limit_on, false],
+    ["Heater", status.is_heater_on, false],
+    ["AC in", status.is_ac_in, false],
+    ["Fully charged", status.is_fully_charged, false],
+  ];
+  for (const [name, isOn, shouldBeOn] of items) {
+    const badge = document.createElement("span");
+    badge.textContent = `${name}: ${isOn ? "on" : "off"}`;
+    if (isOn) badge.className = "on";
+    else if (shouldBeOn) badge.className = "off-warning";
+    statusBar.appendChild(badge);
+  }
+}
+
+function renderCells(live) {
+  const cells = live.analog.cell_voltages_mv;
+  cellGrid.innerHTML = "";
+  cells.forEach((voltage_mV, index) => {
+    const cell = document.createElement("div");
+    cell.className = ["cell", cellLimitClass(voltage_mV),
+      index === live.highest_cell_index && "highest", index === live.lowest_cell_index && "lowest"].filter(Boolean).join(" ");
+    const isBalancing = live.balancing_cells[index];
+    const state = live.alarms?.cell_states[index];
+    cell.title = [isBalancing && "Balancing", state && state !== "Normal" && "Alarm: " + state].filter(Boolean).join(", ");
+    cell.innerHTML = `<span class="cell-number"><span>Cell ${index + 1}</span><span class="balancing">${isBalancing ? "⇄" : ""}</span></span>
+      <span class="cell-voltage">${(voltage_mV / 1000).toFixed(3)} V</span>
+      <span class="cell-bar"><div style="width:${cellBarPercent(voltage_mV)}%"></div></span>`;
+    cellGrid.appendChild(cell);
+  });
+  const balancingCount = live.balancing_cells.filter(Boolean).length;
+  element("cell-summary").textContent = cells.length === 0 ? "" :
+    `min ${cells[live.lowest_cell_index]} mV (cell ${live.lowest_cell_index + 1}) · max ${cells[live.highest_cell_index]} mV (cell ${live.highest_cell_index + 1}) · spread ${live.cell_spread_mv} mV`
+    + (balancingCount ? ` · ${balancingCount} balancing` : "");
+}
+
+function renderTemperatures(live) {
+  const list = element("temperature-list");
+  list.innerHTML = "";
+  const temperatures = live.analog.temperatures_celsius;
+  temperatures.forEach((temperature, index) => {
+    const badge = document.createElement("span");
+    const state = live.alarms?.temperature_states[index];
+    if (state && state !== "Normal") badge.className = "alarm";
+    badge.textContent = `${temperatureName(index, temperatures.length)}: ${temperature.toFixed(1)} °C`;
+    list.appendChild(badge);
+  });
+}
+
+function updateAlarmHistory(live) {
+  const now = new Date();
+  const activeTexts = new Set(live.active_alarms.map(alarm => alarm.text));
+  for (const alarm of live.active_alarms) {
+    const entry = alarmHistory.get(alarm.text);
+    if (!entry || entry.clearedAt) {
+      alarmHistory.set(alarm.text, { severity: alarm.severity, startedAt: now, clearedAt: null });
+      log(`Alarm started: ${alarm.text} (${alarm.severity})`);
+    }
+  }
+  for (const [text, entry] of alarmHistory) {
+    if (!entry.clearedAt && !activeTexts.has(text)) {
+      entry.clearedAt = now;
+      log(`Alarm cleared: ${text}`);
+    }
+  }
+}
+
+function renderAlarms() {
+  const list = element("alarm-list");
+  list.innerHTML = "";
+  const entries = [...alarmHistory.entries()].sort(([, first], [, second]) =>
+    (first.clearedAt ? 1 : 0) - (second.clearedAt ? 1 : 0) || second.startedAt - first.startedAt);
+  if (!entries.some(([, entry]) => !entry.clearedAt)) {
+    const row = document.createElement("li");
+    row.className = "none";
+    row.textContent = "No active alarms.";
+    list.appendChild(row);
+  }
+  for (const [text, entry] of entries) {
+    const row = document.createElement("li");
+    const name = document.createElement("span");
+    name.className = entry.clearedAt ? "cleared" : entry.severity;
+    name.textContent = `${entry.severity}: ${text}`;
+    const times = document.createElement("span");
+    times.className = "identity";
+    times.textContent = `started ${entry.startedAt.toLocaleTimeString()}` + (entry.clearedAt ? `, cleared ${entry.clearedAt.toLocaleTimeString()}` : ", active");
+    row.append(name, times);
+    list.appendChild(row);
+  }
+}
+
+// --- Chart: four stacked panels drawn on one canvas, no library ---
+
+const CHART_SERIES = [
+  { name: "Pack voltage", unit: "V", value: sample => sample.voltage_V, color: "#228b54", decimals: 2 },
+  { name: "Current", unit: "A", value: sample => sample.current_A, color: "#b7791f", decimals: 1 },
+  { name: "SOC", unit: "%", value: sample => sample.soc_percent, color: "#2b6cb0", decimals: 0 },
+  { name: "Cell spread", unit: "mV", value: sample => sample.spread_mV, color: "#c53030", decimals: 0 },
+];
+
+function drawChart() {
+  if (liveContent.hidden || element("tab-live").hidden) return;
+  const pixelRatio = window.devicePixelRatio || 1;
+  const width = chartCanvas.clientWidth;
+  const height = chartCanvas.clientHeight;
+  chartCanvas.width = width * pixelRatio;
+  chartCanvas.height = height * pixelRatio;
+  const context = chartCanvas.getContext("2d");
+  context.scale(pixelRatio, pixelRatio);
+  context.clearRect(0, 0, width, height);
+  const styles = getComputedStyle(document.documentElement);
+  const mutedColor = styles.getPropertyValue("--muted");
+  const borderColor = styles.getPropertyValue("--border");
+  context.font = "11px system-ui, sans-serif";
+
+  const windowSeconds = Number(chartWindowSelect.value);
+  const now = Date.now();
+  const samples = chartSamples.filter(sample => now - sample.time <= windowSeconds * 1000);
+  const panelHeight = height / CHART_SERIES.length;
+  const plotLeft = 110;
+  const plotWidth = width - plotLeft - 8;
+
+  CHART_SERIES.forEach((series, panelIndex) => {
+    const top = panelIndex * panelHeight + 6;
+    const plotHeight = panelHeight - 14;
+    context.strokeStyle = borderColor;
+    context.strokeRect(plotLeft, top, plotWidth, plotHeight);
+    const values = samples.map(series.value).filter(value => value !== null && value !== undefined);
+    context.fillStyle = mutedColor;
+    context.fillText(series.name, 4, top + 12);
+    if (values.length === 0) return;
+    let minimum = Math.min(...values);
+    let maximum = Math.max(...values);
+    if (maximum - minimum < 1e-9) { minimum -= 1; maximum += 1; }
+    context.fillText(`${maximum.toFixed(series.decimals)} ${series.unit}`, 4, top + 26);
+    context.fillText(`${minimum.toFixed(series.decimals)} ${series.unit}`, 4, top + plotHeight);
+    context.strokeStyle = series.color;
+    context.lineWidth = 1.5;
+    context.beginPath();
+    let hasStarted = false;
+    for (const sample of samples) {
+      const value = series.value(sample);
+      if (value === null || value === undefined) continue;
+      const x = plotLeft + plotWidth * (1 - (now - sample.time) / (windowSeconds * 1000));
+      const y = top + plotHeight - (value - minimum) / (maximum - minimum) * plotHeight;
+      if (hasStarted) context.lineTo(x, y); else context.moveTo(x, y);
+      hasStarted = true;
+    }
+    context.stroke();
+  });
+}
+
+chartWindowSelect.onchange = drawChart;
+window.addEventListener("resize", drawChart);
+
+// --- RS485 all packs ---
+
+function renderAllPacks() {
+  const isStack = (connectedBattery?.rs485_addresses.length ?? 0) > 1;
+  allPacksPanel.hidden = !isStack;
+  if (!isStack) return;
+  allPacksBody.innerHTML = "";
+  for (const address of connectedBattery.rs485_addresses) {
+    const live = allPacks.get(address);
+    const row = document.createElement("tr");
+    if (address === connectedBattery.address) row.className = "selected";
+    const cells = live?.analog.cell_voltages_mv ?? [];
+    const columns = live ? [
+      address,
+      (live.analog.state_of_charge_percent ?? "–") + " %",
+      (live.analog.pack_voltage_mv / 1000).toFixed(2) + " V",
+      (live.analog.current_ma / 1000).toFixed(2) + " A",
+      cells[live.lowest_cell_index] + " mV",
+      cells[live.highest_cell_index] + " mV",
+      live.active_alarms.map(alarm => alarm.text).join(", ") || "none",
+    ] : [address, "…", "", "", "", "", ""];
+    for (const column of columns) {
+      const cell = document.createElement("td");
+      cell.textContent = column;
+      row.appendChild(cell);
+    }
+    row.onclick = () => invoke("select_address", { address }).catch(error => log("Error: " + error));
+    allPacksBody.appendChild(row);
+  }
+}
+
+function showLiveData(live) {
+  allPacks.set(live.address, live);
+  renderAllPacks();
+  if (!connectedBattery || live.address !== connectedBattery.address) return;
+  lastLiveData = live;
+  lastGoodPollTime = new Date();
+  showLiveAvailability();
+  liveFreshness.className = "identity";
+  liveFreshness.textContent = `ADR ${live.address} · updated ${lastGoodPollTime.toLocaleTimeString()}`;
+  chartSamples.push({
+    time: lastGoodPollTime.getTime(),
+    voltage_V: live.analog.pack_voltage_mv / 1000,
+    current_A: live.analog.current_ma / 1000,
+    soc_percent: live.analog.state_of_charge_percent,
+    spread_mV: live.cell_spread_mv,
+  });
+  const oldestTime = Date.now() - CHART_HISTORY_SECONDS * 1000;
+  while (chartSamples.length && chartSamples[0].time < oldestTime) chartSamples.shift();
+  renderTiles(live);
+  renderStatusBar(live);
+  renderCells(live);
+  renderTemperatures(live);
+  updateAlarmHistory(live);
+  renderAlarms();
+  drawChart();
+}
+
+function showLiveError(problem) {
+  liveFreshness.className = "identity stale";
+  liveFreshness.textContent = `No reply: ${problem}` + (lastGoodPollTime ? ` (last good ${lastGoodPollTime.toLocaleTimeString()})` : "");
+}
+
+// --- CSV recording ---
+
+function defaultCsvName() {
+  const now = new Date();
+  const pad = number => String(number).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+  return `${connectedBattery?.serial_number || "pack"}_${stamp}.csv`;
+}
+
+function showCsvRecording(path) {
+  csvRecordingPath = path;
+  csvRecordButton.textContent = path ? "Stop recording" : "Record CSV";
+  csvRecordButton.classList.toggle("recording", Boolean(path));
+  csvNameInput.disabled = Boolean(path);
+}
+
+csvRecordButton.onclick = async () => {
+  try {
+    if (csvRecordingPath) {
+      const path = await invoke("stop_csv_recording");
+      if (path) log(`CSV saved: ${path}`);
+      csvNameInput.value = defaultCsvName();
+    } else {
+      const path = await invoke("start_csv_recording", { fileName: csvNameInput.value, utcOffsetMinutes: -new Date().getTimezoneOffset() });
+      log(`Recording every poll to ${path}`);
+    }
+  } catch (error) {
+    log("Error: " + error);
+  }
+};
+
 // --- Recovery ---
 
 listen("log", event => log(event.payload));
 listen("progress", event => { progressBar.value = event.payload; });
 listen("scan-update", event => showScanUpdate(event.payload));
 listen("connection", event => showConnection(event.payload));
+listen("live-data", event => showLiveData(event.payload));
+listen("live-error", event => showLiveError(event.payload));
+listen("cell-limits", event => {
+  cellLimits = event.payload;
+  if (!cellLimits) log("Could not read the cell voltage limits (D1/D3); cells are coloured without them.");
+});
+listen("csv-recording", event => showCsvRecording(event.payload));
 element("refresh").onclick = refreshPorts;
 
 repairButton.onclick = async () => {

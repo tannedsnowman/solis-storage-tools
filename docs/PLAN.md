@@ -93,6 +93,8 @@ The protocol modules contain no Tauri types, so they can be tested with `cargo t
 
 ### 3. Live data tab
 
+**Status: Done 2026-10-29.** `cargo run --example live -- COM7` polls the pack (0x42 + 0x44 in 384 ms, D1/D3 limits, C1/C2) and matches the fixtures; 0x44 parser, alarm text, summary and CSV are unit-tested. Not yet tested: the Live tab by hand (tiles, chart, CSV file, poll speeds), real alarms/balancing bits, and the RS485 "All packs" view.
+
 - **Poll speed**: settable in the top bar (0.5 s, 1 s, 2 s, 5 s, 10 s, or custom; default 1 s).
   - One round: 0x42 + 0x44 every tick.
   - Version, SN and capacity are read once at connect and then every 60 s.

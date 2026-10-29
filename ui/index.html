@@ -13,6 +13,17 @@
       <span id="connection-chip" class="chip">Not connected</span>
       <span id="battery-identity" class="identity"></span>
       <select id="rs485-address" hidden title="RS485 pack"></select>
+      <span class="spacer"></span>
+      <label class="inline" for="poll-interval">Poll every</label>
+      <select id="poll-interval">
+        <option value="500">0.5 s</option>
+        <option value="1000" selected>1 s</option>
+        <option value="2000">2 s</option>
+        <option value="5000">5 s</option>
+        <option value="10000">10 s</option>
+        <option value="custom">Custom…</option>
+      </select>
+      <input id="poll-interval-custom" type="number" min="0.3" step="0.1" value="1" title="Seconds" hidden>
     </div>
     <ul id="scan-list"></ul>
     <details>
@@ -29,11 +40,83 @@
     </details>
   </div>
 
-  <div class="row"><label for="port">Recovery port</label><select id="port"></select></div>
-  <div class="row"><label for="file">App file (.bin)</label><input id="file" type="file" accept=".bin"></div>
-  <button id="repair" class="primary">Repair</button>
-  <progress id="progress" max="100" value="0"></progress>
-  <pre id="log"></pre>
+  <nav class="tabs">
+    <button class="tab active" data-tab="live">Live</button>
+    <button class="tab" data-tab="recovery">Recovery</button>
+    <button class="tab" data-tab="log">Log</button>
+  </nav>
+
+  <section id="tab-live" class="tab-page">
+    <div id="live-empty" class="empty">Connect to a battery to see live data.</div>
+    <div id="live-content" hidden>
+      <div class="row">
+        <span id="live-freshness" class="identity"></span>
+        <span class="spacer"></span>
+        <input id="csv-name" type="text" title="CSV file name (saved in Documents\PACE BMS Repair)">
+        <button id="csv-record">Record CSV</button>
+      </div>
+
+      <div class="tiles">
+        <div class="tile"><span class="tile-label">SOC</span><span id="tile-soc" class="tile-value"></span></div>
+        <div class="tile"><span class="tile-label">Pack voltage</span><span id="tile-voltage" class="tile-value"></span></div>
+        <div class="tile"><span class="tile-label">Current</span><span id="tile-current" class="tile-value"></span><span id="tile-current-direction" class="tile-note"></span></div>
+        <div class="tile"><span class="tile-label">Power</span><span id="tile-power" class="tile-value"></span></div>
+        <div class="tile"><span class="tile-label">Remaining / full</span><span id="tile-capacity" class="tile-value"></span></div>
+        <div class="tile"><span class="tile-label">SOH</span><span id="tile-soh" class="tile-value"></span></div>
+        <div class="tile"><span class="tile-label">Cycles</span><span id="tile-cycles" class="tile-value"></span></div>
+        <div class="tile"><span class="tile-label" id="tile-time-label">Time</span><span id="tile-time" class="tile-value"></span></div>
+      </div>
+
+      <div id="status-bar" class="status-bar"></div>
+
+      <div class="panel">
+        <div class="panel-title">Cells <span id="cell-summary" class="identity"></span></div>
+        <div id="cell-grid" class="cell-grid"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">Temperatures</div>
+        <div id="temperature-list" class="temperature-list"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">Alarms</div>
+        <ul id="alarm-list" class="alarm-list"></ul>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title row">Chart
+          <select id="chart-window">
+            <option value="600">10 min</option>
+            <option value="1800">30 min</option>
+            <option value="3600">1 h</option>
+            <option value="7200">2 h</option>
+          </select>
+        </div>
+        <canvas id="chart"></canvas>
+      </div>
+
+      <div id="all-packs-panel" class="panel" hidden>
+        <div class="panel-title">All packs (RS485)</div>
+        <table id="all-packs">
+          <thead><tr><th>ADR</th><th>SOC</th><th>Voltage</th><th>Current</th><th>Min cell</th><th>Max cell</th><th>Alarms</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-recovery" class="tab-page" hidden>
+    <div class="row"><label for="port">Recovery port</label><select id="port"></select></div>
+    <div class="row"><label for="file">App file (.bin)</label><input id="file" type="file" accept=".bin"></div>
+    <button id="repair" class="primary">Repair</button>
+    <progress id="progress" max="100" value="0"></progress>
+    <pre id="recovery-log" class="log"></pre>
+  </section>
+
+  <section id="tab-log" class="tab-page" hidden>
+    <pre id="log" class="log"></pre>
+  </section>
 <script src="app.js"></script>
 </body>
 </html>

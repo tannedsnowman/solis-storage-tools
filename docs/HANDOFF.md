@@ -13,8 +13,10 @@ One small Tauri exe that anyone can send around and use to:
 ## What works today
 
 - **Connect** (top bar): scans every COM port at once, read-only, and keeps the port where a battery answers (chip shows port · baud · RS232 · App running, plus model and SN). Advanced = manual port/baud/ADR. Tested on COM7 with `cargo run --example scan`.
+- **Live tab**: after connect it polls 0x42 + 0x44 (speed set in the top bar), shows tiles, status, cell grid coloured by the D1/D3 limits, temperatures, alarms with start/clear times, a chart, and records CSV to `Documents\PACE BMS Repair\`. Read-only. Tested with `cargo run --example live -- COM7`.
+- Tabs: Live, Recovery, Log.
 - Recovery: Pick a COM port and the .bin, press Repair. It finds the bootloader baud rate (57600, then 19200, then 9600), sends 0x62/0x63/0x64, and if the first block fails with status 2 it runs the "unstick" routine, then retries (3 tries).
-- Builds to a 3.2 MB exe. The window opens. **It hasn't been tested on a battery yet**; the same flow in Python ([reference/bms_upgrade.py](../reference/bms_upgrade.py)) recovered the battery on 2026-10-29.
+- Builds to a 3.3 MB exe. The window opens. **It hasn't been tested on a battery yet**; the same flow in Python ([reference/bms_upgrade.py](../reference/bms_upgrade.py)) recovered the battery on 2026-10-29.
 
 ## The recovery story (why "unstick" exists)
 
