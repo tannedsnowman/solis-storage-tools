@@ -1,0 +1,20 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PACE BMS Repair",
+  "version": "0.1.0",
+  "identifier": "com.solis.pacebmsrepair",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      { "title": "PACE BMS Repair", "width": 720, "height": 560, "minWidth": 520, "minHeight": 420 }
+    ],
+    "security": { "csp": null }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.png", "icons/icon.ico"]
+  }
+}

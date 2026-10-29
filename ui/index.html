@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PACE BMS Repair</title>
+<style>
+  :root { --background: #f4f6f5; --panel: #ffffff; --text: #1d2420; --muted: #5d6a63; --accent: #228b54; --border: #d5dcd8; --log: #0f1512; --log-text: #c9e8d6; }
+  @media (prefers-color-scheme: dark) {
+    :root { --background: #131816; --panel: #1b221f; --text: #e4ebe7; --muted: #93a29a; --border: #2c3631; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: var(--background); color: var(--text); font: 14px system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; gap: 10px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  label { width: 110px; color: var(--muted); }
+  select, input[type=file] { flex: 1; padding: 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); }
+  button { padding: 7px 14px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); cursor: pointer; }
+  #repair { background: var(--accent); color: #fff; border: none; font-weight: 600; padding: 10px; }
+  #repair:disabled { opacity: .5; cursor: default; }
+  progress { width: 100%; height: 14px; accent-color: var(--accent); }
+  #log { flex: 1; margin: 0; padding: 10px; overflow: auto; background: var(--log); color: var(--log-text); border-radius: 6px; font: 12px ui-monospace, Consolas, monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <div class="row"><label for="port">COM port</label><select id="port"></select><button id="refresh">Refresh</button></div>
+  <div class="row"><label for="file">App file (.bin)</label><input id="file" type="file" accept=".bin"></div>
+  <button id="repair">Repair</button>
+  <progress id="progress" max="100" value="0"></progress>
+  <pre id="log"></pre>
+<script>
+  const { invoke } = window.__TAURI__.core;
+  const { listen } = window.__TAURI__.event;
+  const portSelect = document.getElementById("port");
+  const fileInput = document.getElementById("file");
+  const repairButton = document.getElementById("repair");
+  const progressBar = document.getElementById("progress");
+  const logBox = document.getElementById("log");
+
+  function log(text) {
+    logBox.textContent += new Date().toLocaleTimeString() + " " + text + "\n";
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+
+  async function refreshPorts() {
+    const ports = await invoke("list_ports");
+    portSelect.innerHTML = "";
+    for (const port of ports) {
+      const option = document.createElement("option");
+      option.value = port.name;
+      option.textContent = port.description ? `${port.name} - ${port.description}` : port.name;
+      portSelect.appendChild(option);
+    }
+  }
+
+  listen("log", event => log(event.payload));
+  listen("progress", event => { progressBar.value = event.payload; });
+  document.getElementById("refresh").onclick = refreshPorts;
+
+  repairButton.onclick = async () => {
+    const file = fileInput.files[0];
+    if (!portSelect.value || !file) return log("Pick a COM port and an app file first.");
+    if (file.name.toUpperCase().includes("OTA")) return log("That is an OTA file. Use the non-OTA .bin (no header).");
+    repairButton.disabled = true;
+    try {
+      log(`File: ${file.name}`);
+      const image = Array.from(new Uint8Array(await file.arrayBuffer()));
+      await invoke("repair", { portName: portSelect.value, image });
+    } catch (error) {
+      log("Error: " + error);
+    }
+    repairButton.disabled = false;
+  };
+
+  refreshPorts();
+</script>
+</body>
+</html>
