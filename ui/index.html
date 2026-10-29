@@ -51,7 +51,7 @@
     <button class="tab active" data-tab="live">Live</button>
     <button class="tab" data-tab="settings">Settings</button>
     <button class="tab" data-tab="calibration">Calibration</button>
-    <button class="tab" data-tab="recovery">Recovery</button>
+    <button class="tab" data-tab="firmware">Firmware update</button>
     <button class="tab" data-tab="log">Log</button>
   </nav>
 
@@ -232,11 +232,11 @@
     </div>
   </section>
 
-  <section id="tab-recovery" class="tab-page" hidden>
-    <div class="row"><label for="port">Recovery port</label><select id="port"></select></div>
+  <section id="tab-firmware" class="tab-page" hidden>
+    <div class="row"><label for="port">Port</label><select id="port"></select></div>
     <div class="row"><label for="file">App file (.bin)</label><input id="file" type="file" accept=".bin"></div>
     <ul id="firmware-checks" class="firmware-checks"></ul>
-    <button id="repair" class="primary" data-access="admin">Repair</button>
+    <button id="repair" class="primary" data-access="admin" title="Send the app file through the PACE bootloader (for a pack stuck in the bootloader)">Recovery</button>
     <progress id="progress" max="100" value="0"></progress>
     <pre id="recovery-log" class="log"></pre>
   </section>
@@ -294,6 +294,9 @@
       </div>
     </form>
   </dialog>
+<div id="scroll-hint" class="scroll-hint" hidden>
+    <button id="scroll-hint-button" type="button">▼ More below</button>
+  </div>
 <script src="app.js"></script>
 </body>
 </html>

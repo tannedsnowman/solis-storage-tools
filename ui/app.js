@@ -14,6 +14,7 @@ const fileInput = element("file");
 const repairButton = element("repair");
 const progressBar = element("progress");
 const logBoxes = [element("log"), element("recovery-log")];
+const scrollHint = element("scroll-hint");
 
 function log(text) {
   for (const logBox of logBoxes) {
@@ -28,7 +29,46 @@ function showTab(name) {
   for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.tab === name);
   for (const page of document.querySelectorAll(".tab-page")) page.hidden = page.id !== "tab-" + name;
   if (name === "live") drawChart();
+  scheduleScrollHintUpdate();
 }
+
+// --- "More below" hint ---
+
+function visibleTabPage() {
+  return document.querySelector(".tab-page:not([hidden])");
+}
+
+/** Shows the hint while the open tab has content below the bottom edge. */
+function updateScrollHint() {
+  const page = visibleTabPage();
+  const hasMoreBelow = page !== null && page.scrollTop + page.clientHeight < page.scrollHeight - 8;
+  scrollHint.hidden = !hasMoreBelow;
+  if (hasMoreBelow) {
+    const pageBox = page.getBoundingClientRect();
+    scrollHint.style.left = pageBox.left + "px";
+    scrollHint.style.width = page.clientWidth + "px";
+    scrollHint.style.top = (pageBox.bottom - scrollHint.offsetHeight) + "px";
+  }
+}
+
+let isScrollHintUpdateScheduled = false;
+
+function scheduleScrollHintUpdate() {
+  if (isScrollHintUpdateScheduled) return;
+  isScrollHintUpdateScheduled = true;
+  requestAnimationFrame(() => {
+    isScrollHintUpdateScheduled = false;
+    updateScrollHint();
+  });
+}
+
+element("scroll-hint-button").onclick = () => {
+  const page = visibleTabPage();
+  page?.scrollBy({ top: page.clientHeight * 0.8, behavior: "smooth" });
+};
+for (const page of document.querySelectorAll(".tab-page")) page.addEventListener("scroll", scheduleScrollHintUpdate, { passive: true });
+window.addEventListener("resize", scheduleScrollHintUpdate);
+new MutationObserver(scheduleScrollHintUpdate).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "open", "class"] });
 
 for (const tab of document.querySelectorAll(".tab")) tab.onclick = () => showTab(tab.dataset.tab);
 
@@ -74,7 +114,7 @@ function showConnection(battery) {
   connectionChip.textContent = [battery.port_name, battery.baud_rate, battery.link_type, isInBootloader ? "In bootloader" : "App running"]
     .filter(Boolean).join(" · ");
   batteryIdentity.textContent = isInBootloader
-    ? "Use Repair below to recover it."
+    ? "Use Recovery on the Firmware update tab."
     : [battery.model, battery.serial_number && "SN " + battery.serial_number].filter(Boolean).join(" · ");
   portSelect.value = battery.port_name;
   if (battery.rs485_addresses.length > 1) {
@@ -233,7 +273,7 @@ function showLiveAvailability() {
   liveContent.hidden = !liveEmpty.hidden;
   if (!connectedBattery) liveFreshness.className = "identity stale";
   if (!connectedBattery && lastLiveData) liveFreshness.textContent = "Disconnected. Last data " + lastGoodPollTime.toLocaleTimeString();
-  if (connectedBattery?.state === "InBootloader") liveEmpty.textContent = "The pack is in the bootloader. Use the Recovery tab.";
+  if (connectedBattery?.state === "InBootloader") liveEmpty.textContent = "The pack is in the bootloader. Use Recovery on the Firmware update tab.";
   else liveEmpty.textContent = "Connect to a battery to see live data.";
   if (!csvNameInput.value) csvNameInput.value = defaultCsvName();
 }
