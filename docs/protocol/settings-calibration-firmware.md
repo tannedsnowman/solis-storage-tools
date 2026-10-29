@@ -86,7 +86,8 @@ Import only fills the form. Pressing Write then sends every group.
 - **Pack voltage**: AD.
 - **Current**: charge AC, zero AA, discharge AB. Each is u16 = value / 10.
 - **Capacity**: set A7, read A6. Remaining, full and design, each u16 / 10.
-- **SOC release percentage**: A5, 1 byte.
+- **A5** (`SetCapacityReleasePercentage`): in the OT057 UI this is the "intermittent charge limit", 75–96 %, 1 byte. It does not set SOC; SOC is remaining / full, so set the remaining capacity with A7.
+- Units in PbmsTools (OT057): voltages in mV (A9, AD sent as is); currents in mA, sent / 10 (AC, AA, AB); capacity in mAh, sent / 10. A6 on our pack: 29.91 / 100.80 / 105.00 Ah.
 - **RTC**: set B2, read B1. `YY-2000 M D h m s`.
 - **Temperature**: not in V27. OT057 has extra coefficients around line 3436.
 
@@ -96,7 +97,7 @@ Import only fills the form. Pressing Write then sends every group.
 - **Discharge MOSFET**: 9B, same values.
 - **Sleep**: 9C.
 - **Restore defaults**: A4.
-- **History**: read A1 (u16 index), clear B3.
+- **History**: read A1 (u16 index, 0 = newest), clear B3. Record (`case 161` in OT057): time (6 bytes), cell count + u16 mV each, temperature count + u16 (K × 10), current i16 × 10 mA, pack mV, remaining and full u16 × 10 mAh, then protection 1, protection 2, fault 1, warning 1, warning 2, and optionally the instruction byte (MOSFETs), 2 skipped bytes, fault 2, fault 3 and two reason bytes (bit 0 of the second = boot). Our pack: 72-byte records, 872 of them, record 0 in `tests/fixtures/A1.txt`.
 - **Control category**: 0x99 + 1 byte (`PBmsLVTools.Interface/ControlCategory.cs`). Categories: balancing, system lock, LED, buzzer, current-limit gear, CAN protocol.
 - **Test mode**: FF `[01]`.
 - **Serial numbers**: set BMS SN C3, pack SN C4.

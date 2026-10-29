@@ -44,6 +44,7 @@
   <nav class="tabs">
     <button class="tab active" data-tab="live">Live</button>
     <button class="tab" data-tab="settings">Settings</button>
+    <button class="tab" data-tab="calibration">Calibration</button>
     <button class="tab" data-tab="recovery">Recovery</button>
     <button class="tab" data-tab="log">Log</button>
   </nav>
@@ -121,6 +122,107 @@
     <div id="settings-status" class="identity">Connect to a battery, then press Read all.</div>
     <ul id="settings-problems" class="problem-list"></ul>
     <div id="settings-sections" class="settings-sections"></div>
+  </section>
+
+  <section id="tab-calibration" class="tab-page" hidden>
+    <div class="row">
+      <button id="calibration-read" class="primary">Read</button>
+      <span id="calibration-status" class="identity">Connect to a battery, then press Read.</span>
+    </div>
+    <div class="settings-groups">
+      <div class="panel">
+        <div class="panel-title">Calibration</div>
+        <span class="identity">Measure with a good meter, type the real value, press Calibrate. Values far from what the pack reads are refused.</span>
+        <table id="calibration-table">
+          <thead><tr><th>Item</th><th>Pack reads</th><th>Actual</th><th></th><th>Before → after</th></tr></thead>
+          <tbody>
+            <tr data-target="PackVoltage" data-unit="V"><td>Pack voltage</td><td class="pack-value"></td><td><input type="number" step="0.001"> V</td><td><button data-access="technician">Calibrate</button></td><td class="result"></td></tr>
+            <tr data-target="CellReference" data-unit="V"><td>Cell reference (average cell)</td><td class="pack-value"></td><td><input type="number" step="0.001"> V</td><td><button data-access="technician">Calibrate</button></td><td class="result"></td></tr>
+            <tr data-target="ChargeCurrent" data-unit="A"><td>Charge current</td><td class="pack-value"></td><td><input type="number" step="0.01"> A</td><td><button data-access="technician">Calibrate</button></td><td class="result"></td></tr>
+            <tr data-target="DischargeCurrent" data-unit="A"><td>Discharge current (positive)</td><td class="pack-value"></td><td><input type="number" step="0.01"> A</td><td><button data-access="technician">Calibrate</button></td><td class="result"></td></tr>
+            <tr data-target="ZeroCurrent" data-unit="A"><td>Zero current (nothing connected)</td><td class="pack-value"></td><td></td><td><button data-access="technician">Set zero</button></td><td class="result"></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">Capacity and SOC</div>
+        <table>
+          <thead><tr><th></th><th>Pack</th><th>New</th></tr></thead>
+          <tbody>
+            <tr><td>Remaining</td><td id="capacity-remaining-pack" class="pack-value"></td><td><input id="capacity-remaining" type="number" step="0.01" min="0"> Ah</td></tr>
+            <tr><td>Full</td><td id="capacity-full-pack" class="pack-value"></td><td><input id="capacity-full" type="number" step="0.01" min="0"> Ah</td></tr>
+            <tr><td>Design</td><td id="capacity-design-pack" class="pack-value"></td><td><input id="capacity-design" type="number" step="0.01" min="0"> Ah</td></tr>
+          </tbody>
+        </table>
+        <div class="row">
+          <button id="capacity-write" data-access="technician">Write capacity</button>
+          <span class="spacer"></span>
+          <span>SOC</span><input id="soc-new" type="number" min="0" max="100" step="1"> %
+          <button id="soc-write" data-access="technician">Set SOC</button>
+        </div>
+        <span id="capacity-result" class="identity"></span>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">Clock</div>
+        <div class="row"><span>Pack:</span><strong id="clock-pack"></strong></div>
+        <div class="row"><span>PC:</span><span id="clock-pc"></span><span class="spacer"></span><button id="clock-set" data-access="technician">Set to PC time</button></div>
+        <span id="clock-result" class="identity"></span>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">Control <span class="identity">Admin</span></div>
+        <div class="row">
+          <span class="control-label">Charge MOSFET</span>
+          <button data-action="ChargeMosfetOn" data-access="admin">On</button>
+          <button data-action="ChargeMosfetOff" data-access="admin">Off</button>
+        </div>
+        <div class="row">
+          <span class="control-label">Discharge MOSFET</span>
+          <button data-action="DischargeMosfetOn" data-access="admin">On</button>
+          <button data-action="DischargeMosfetOff" data-access="admin">Off</button>
+        </div>
+        <div class="row">
+          <span class="control-label">Static balancing</span>
+          <button data-action="BalancingOn" data-access="admin">On</button>
+          <button data-action="BalancingOff" data-access="admin">Off</button>
+        </div>
+        <div class="row">
+          <span class="control-label">LED alarm</span>
+          <button data-action="LedAlarmOn" data-access="admin">On</button>
+          <button data-action="LedAlarmOff" data-access="admin">Off</button>
+        </div>
+        <div class="row">
+          <span class="control-label">Buzzer alarm</span>
+          <button data-action="BuzzerOn" data-access="admin">On</button>
+          <button data-action="BuzzerOff" data-access="admin">Off</button>
+        </div>
+        <div class="row">
+          <button data-action="Sleep" data-access="admin">Sleep</button>
+          <button data-action="ClearHistory" data-access="admin">Clear history</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">Serial numbers <span class="identity">Admin</span></div>
+        <div class="row"><span class="control-label">BMS SN</span><input id="serial-number-bms" type="text" maxlength="20"><button id="serial-number-bms-write" data-access="admin">Write</button></div>
+        <div class="row"><span class="control-label">Pack SN</span><input id="serial-number-pack" type="text" maxlength="20"><button id="serial-number-pack-write" data-access="admin">Write</button></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title row">History log
+        <button id="history-read">Read</button>
+        <button id="history-stop" hidden>Stop</button>
+        <button id="history-export">Export CSV</button>
+        <span id="history-status" class="identity"></span>
+      </div>
+      <table id="history-table">
+        <thead><tr><th>#</th><th>Time</th><th>Voltage</th><th>Current</th><th>Remaining</th><th>Min / max cell</th><th>Alarms</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
   </section>
 
   <section id="tab-recovery" class="tab-page" hidden>

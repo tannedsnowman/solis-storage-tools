@@ -56,6 +56,7 @@ function showConnection(battery) {
   connectedBattery = battery;
   if (isNewBattery) resetLiveView();
   if (isNewBattery || !battery) resetSettingsView();
+  if (isNewBattery || !battery) resetCalibrationView();
   showLiveAvailability();
   const isConnected = battery !== null;
   connectButton.hidden = isConnected;
@@ -506,6 +507,7 @@ function showLiveData(live) {
   updateAlarmHistory(live);
   renderAlarms();
   drawChart();
+  showCalibrationReadings(live.analog);
 }
 
 function showLiveError(problem) {
@@ -858,6 +860,311 @@ invoke("get_settings_layout").then(layout => {
   settingsLayout = layout;
   renderSettingsLayout();
 });
+
+// --- Calibration and control ---
+
+const HISTORY_TABLE_LIMIT = 2000;
+const calibrationStatus = element("calibration-status");
+const calibrationRows = [...element("calibration-table").querySelectorAll("tbody tr")];
+const historyBody = element("history-table").querySelector("tbody");
+const historyStatus = element("history-status");
+const historyReadButton = element("history-read");
+const historyStopButton = element("history-stop");
+
+let packCapacity = null;
+let historyCount = 0;
+
+const ampereHours = milliampereHours => (milliampereHours / 1000).toFixed(2);
+
+/** What the pack reads for one calibration row, in the row's unit (V or A); as `CalibrationTarget::live_reading`. */
+function calibrationReading(target, analog) {
+  const cells = analog.cell_voltages_mv;
+  switch (target) {
+    case "PackVoltage": return analog.pack_voltage_mv / 1000;
+    case "CellReference": return cells.length ? cells.reduce((sum, voltage) => sum + voltage, 0) / cells.length / 1000 : 0;
+    case "DischargeCurrent": return -analog.current_ma / 1000;
+    default: return analog.current_ma / 1000;
+  }
+}
+
+function formatReading(row, value) {
+  return row.dataset.unit === "V" ? `${value.toFixed(3)} V` : `${value.toFixed(2)} A`;
+}
+
+function showCalibrationReadings(analog) {
+  for (const row of calibrationRows) {
+    row.querySelector(".pack-value").textContent = formatReading(row, calibrationReading(row.dataset.target, analog));
+  }
+}
+
+function showCapacity(capacity) {
+  packCapacity = capacity;
+  const fields = [["remaining", "remaining_capacity_mah"], ["full", "full_capacity_mah"], ["design", "design_capacity_mah"]];
+  for (const [name, key] of fields) {
+    element(`capacity-${name}-pack`).textContent = capacity ? ampereHours(capacity[key]) + " Ah" : "";
+    element(`capacity-${name}`).value = capacity ? ampereHours(capacity[key]) : "";
+  }
+  element("soc-new").value = capacity && capacity.full_capacity_mah
+    ? Math.round(capacity.remaining_capacity_mah * 100 / capacity.full_capacity_mah) : "";
+}
+
+function showClock(text) {
+  element("clock-pack").textContent = text ?? "";
+}
+
+function resetCalibrationView() {
+  showCapacity(null);
+  showClock(null);
+  for (const row of calibrationRows) {
+    row.querySelector(".pack-value").textContent = "";
+    row.querySelector(".result").textContent = "";
+    const input = row.querySelector("input");
+    if (input) input.value = "";
+  }
+  element("capacity-result").textContent = "";
+  element("clock-result").textContent = "";
+  element("serial-number-bms").value = "";
+  element("serial-number-pack").value = connectedBattery?.serial_number ?? "";
+  historyBody.innerHTML = "";
+  historyCount = 0;
+  historyStatus.textContent = "";
+  calibrationStatus.textContent = connectedBattery ? "Press Read." : "Connect to a battery, then press Read.";
+}
+
+function pcClockTime() {
+  const now = new Date();
+  return {
+    year: now.getFullYear(), month: now.getMonth() + 1, day: now.getDate(),
+    hour: now.getHours(), minute: now.getMinutes(), second: now.getSeconds(),
+  };
+}
+
+function showPcClock() {
+  const time = pcClockTime();
+  const pad = number => String(number).padStart(2, "0");
+  element("clock-pc").textContent = `${time.year}-${pad(time.month)}-${pad(time.day)} ${pad(time.hour)}:${pad(time.minute)}:${pad(time.second)}`;
+}
+
+setInterval(showPcClock, 1000);
+showPcClock();
+
+function isRunningPackConnected() {
+  if (connectedBattery?.state === "AppRunning") return true;
+  log("Connect to a running pack first.");
+  return false;
+}
+
+element("calibration-read").onclick = async () => {
+  if (!isRunningPackConnected()) return;
+  const button = element("calibration-read");
+  setButtonBusy(button, true);
+  calibrationStatus.textContent = "Reading…";
+  try {
+    const values = await invoke("read_calibration_values");
+    showCalibrationReadings(values.analog);
+    showCapacity(values.capacity);
+    showClock(values.clock && formatClock(values.clock));
+    calibrationStatus.textContent = `Read at ${new Date().toLocaleTimeString()}` +
+      (values.problems.length ? `; ${values.problems.join("; ")}` : ".");
+  } catch (error) {
+    calibrationStatus.textContent = String(error);
+    log("Error: " + error);
+  }
+  setButtonBusy(button, false);
+};
+
+function formatClock(time) {
+  const pad = number => String(number).padStart(2, "0");
+  return `${time.year}-${pad(time.month)}-${pad(time.day)} ${pad(time.hour)}:${pad(time.minute)}:${pad(time.second)}`;
+}
+
+for (const row of calibrationRows) {
+  const button = row.querySelector("button");
+  const resultCell = row.querySelector(".result");
+  button.onclick = async () => {
+    if (!isRunningPackConnected()) return;
+    const target = row.dataset.target;
+    const input = row.querySelector("input");
+    const isZero = target === "ZeroCurrent";
+    const measured = isZero ? 0 : Number(input.value);
+    if (!isZero && (input.value === "" || !Number.isFinite(measured))) return log("Type the measured value first.");
+    const title = row.cells[0].textContent;
+    const packReads = row.querySelector(".pack-value").textContent || "?";
+    const isConfirmed = await askSettingsConfirmation(`Calibrate ${title}?`,
+      [[title, packReads, isZero ? "0 A" : formatReading(row, measured)]],
+      "The pack's calibration is changed. It is read again afterwards.", "Calibrate");
+    if (!isConfirmed) return log("Calibration cancelled.");
+    setButtonBusy(button, true);
+    resultCell.className = "result";
+    resultCell.textContent = "Writing…";
+    try {
+      const report = await invoke("calibrate", { target, measured: Math.round(measured * 1000) });
+      resultCell.classList.add("ok");
+      resultCell.textContent = `${formatReading(row, report.before / 1000)} → ${formatReading(row, report.after / 1000)}`;
+    } catch (error) {
+      resultCell.classList.add("failed");
+      resultCell.textContent = String(error);
+      log("Error: " + error);
+    }
+    setButtonBusy(button, false);
+  };
+}
+
+function describeCapacity(capacity) {
+  return `${ampereHours(capacity.remaining_capacity_mah)} / ${ampereHours(capacity.full_capacity_mah)} / ${ampereHours(capacity.design_capacity_mah)} Ah`;
+}
+
+async function writeCapacity(button, request, rows) {
+  if (!isRunningPackConnected()) return;
+  if (packCapacity === null) return log("Press Read first.");
+  const isConfirmed = await askSettingsConfirmation("Write the capacity to the battery?", rows,
+    "Written with A7, then read back (A6).", "Write to battery");
+  if (!isConfirmed) return log("Capacity write cancelled.");
+  setButtonBusy(button, true);
+  const resultText = element("capacity-result");
+  resultText.textContent = "Writing…";
+  try {
+    const report = await invoke("write_capacity", request);
+    showCapacity(report.after);
+    resultText.textContent = `Remaining / full / design: ${describeCapacity(report.before)} → ${describeCapacity(report.after)}`;
+  } catch (error) {
+    resultText.textContent = String(error);
+    log("Error: " + error);
+  }
+  setButtonBusy(button, false);
+}
+
+element("capacity-write").onclick = () => {
+  const toMilliampereHours = name => Math.round(Number(element(`capacity-${name}`).value) * 1000);
+  const capacity = {
+    remaining_capacity_mah: toMilliampereHours("remaining"),
+    full_capacity_mah: toMilliampereHours("full"),
+    design_capacity_mah: toMilliampereHours("design"),
+  };
+  if (packCapacity === null) return log("Press Read first.");
+  const rows = [["remaining_capacity_mah", "Remaining"], ["full_capacity_mah", "Full"], ["design_capacity_mah", "Design"]]
+    .map(([key, label]) => [label, ampereHours(packCapacity[key]) + " Ah", ampereHours(capacity[key]) + " Ah"]);
+  writeCapacity(element("capacity-write"), { capacity, stateOfChargePercent: null }, rows);
+};
+
+element("soc-write").onclick = () => {
+  const percent = Number(element("soc-new").value);
+  if (!Number.isInteger(percent) || percent < 0 || percent > 100) return log("SOC must be 0–100 %.");
+  if (packCapacity === null) return log("Press Read first.");
+  const oldPercent = Math.round(packCapacity.remaining_capacity_mah * 100 / packCapacity.full_capacity_mah);
+  writeCapacity(element("soc-write"), { capacity: null, stateOfChargePercent: percent },
+    [["SOC (sets the remaining capacity)", oldPercent + " %", percent + " %"]]);
+};
+
+element("clock-set").onclick = async () => {
+  if (!isRunningPackConnected()) return;
+  const button = element("clock-set");
+  const time = pcClockTime();
+  setButtonBusy(button, true);
+  const resultText = element("clock-result");
+  try {
+    const report = await invoke("set_clock", { time });
+    showClock(report.after);
+    resultText.textContent = `${report.before} → ${report.after}`;
+  } catch (error) {
+    resultText.textContent = String(error);
+    log("Error: " + error);
+  }
+  setButtonBusy(button, false);
+};
+
+const CONTROL_WARNINGS = {
+  ChargeMosfetOff: "The pack stops taking charge until it is switched on again.",
+  DischargeMosfetOff: "The pack stops giving power: anything it supplies switches off.",
+  Sleep: "The pack goes to sleep and stops answering until it is woken (button or charger).",
+  ClearHistory: "Every record in the pack's history log is deleted. Read and export it first.",
+};
+
+for (const button of document.querySelectorAll("[data-action]")) {
+  button.onclick = async () => {
+    if (!isRunningPackConnected()) return;
+    const action = button.dataset.action;
+    const title = `${button.closest(".row").querySelector(".control-label")?.textContent ?? ""} ${button.textContent}`.trim();
+    const isConfirmed = await askSettingsConfirmation(`${title}?`, [], CONTROL_WARNINGS[action] ?? "Sent once to the pack.", title);
+    if (!isConfirmed) return log(`${title} cancelled.`);
+    setButtonBusy(button, true);
+    try {
+      await invoke("run_control_action", { action });
+    } catch (error) {
+      log("Error: " + error);
+    }
+    setButtonBusy(button, false);
+  };
+}
+
+for (const [kind, name] of [["Bms", "bms"], ["Pack", "pack"]]) {
+  const button = element(`serial-number-${name}-write`);
+  button.onclick = async () => {
+    if (!isRunningPackConnected()) return;
+    const serialNumber = element(`serial-number-${name}`).value.trim();
+    if (!serialNumber) return log("Type the serial number first.");
+    const label = kind === "Bms" ? "BMS SN" : "Pack SN";
+    const isConfirmed = await askSettingsConfirmation(`Write the ${label}?`,
+      [[label, kind === "Pack" ? connectedBattery.serial_number : "?", serialNumber]],
+      "Read back afterwards. Backups and logs use the pack SN.", "Write to battery");
+    if (!isConfirmed) return log("Serial number write cancelled.");
+    setButtonBusy(button, true);
+    try {
+      await invoke("write_serial_number", { kind, serialNumber });
+    } catch (error) {
+      log("Error: " + error);
+    }
+    setButtonBusy(button, false);
+  };
+}
+
+function addHistoryRow(record) {
+  historyCount += 1;
+  historyStatus.textContent = `${historyCount} record(s)…`;
+  if (historyBody.rows.length >= HISTORY_TABLE_LIMIT) return;
+  const cells = record.cell_voltages_mv;
+  const row = historyBody.insertRow();
+  for (const text of [
+    record.index,
+    record.time,
+    (record.pack_voltage_mv / 1000).toFixed(2) + " V",
+    (record.current_ma / 1000).toFixed(2) + " A",
+    ampereHours(record.remaining_capacity_mah) + " Ah",
+    cells.length ? `${Math.min(...cells)} / ${Math.max(...cells)} mV` : "",
+    record.alarms.join(", ") + (record.is_boot_record ? " (boot)" : ""),
+  ]) row.insertCell().textContent = text;
+}
+
+listen("history-record", event => addHistoryRow(event.payload));
+
+historyReadButton.onclick = async () => {
+  if (!isRunningPackConnected()) return;
+  historyBody.innerHTML = "";
+  historyCount = 0;
+  setButtonBusy(historyReadButton, true);
+  historyStopButton.hidden = false;
+  historyStatus.textContent = "Reading (about 4 records a second)…";
+  try {
+    const count = await invoke("read_history");
+    historyStatus.textContent = `${count} record(s) read` +
+      (count > HISTORY_TABLE_LIMIT ? `, the first ${HISTORY_TABLE_LIMIT} shown; Export CSV has them all.` : ".");
+  } catch (error) {
+    historyStatus.textContent = String(error);
+    log("Error: " + error);
+  }
+  historyStopButton.hidden = true;
+  setButtonBusy(historyReadButton, false);
+};
+
+historyStopButton.onclick = () => invoke("stop_history_read");
+
+element("history-export").onclick = async () => {
+  try {
+    log(`History exported: ${await invoke("export_history_csv", { utcOffsetMinutes: utcOffsetMinutes() })}`);
+  } catch (error) {
+    log("Export failed: " + error);
+  }
+};
 
 // --- Padlock: one unlock for the whole app ---
 

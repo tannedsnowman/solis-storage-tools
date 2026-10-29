@@ -107,3 +107,10 @@ dialog.wide { width: 620px; }
 .firmware-checks { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
 .firmware-checks .ok { color: var(--accent); }
 .firmware-checks .refused { color: var(--danger); font-weight: 600; }
+
+#calibration-table input[type=number] { width: 90px; }
+#calibration-table .result, .pack-value { color: var(--muted); font-variant-numeric: tabular-nums; }
+#calibration-table .result.ok { color: var(--accent); }
+#calibration-table .result.failed { color: var(--danger); }
+.control-label { width: 130px; color: var(--muted); }
+#history-table td:last-child { color: var(--danger); }

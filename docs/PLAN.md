@@ -143,6 +143,8 @@ The protocol modules contain no Tauri types, so they can be tested with `cargo t
 
 ### 6. Calibration + control tab
 
+**Status: Done 2026-10-29.** `src/pace_calibration.rs` (calibration with our range and "close to the pack's reading" checks, capacity/SOC, clock, control, SNs, A1 history parser and CSV), 14 new unit tests on the A6/B1/42/A1 fixtures; the Calibration tab and its Tauri commands. Read-only on COM7 with `cargo run --example calibration -- COM7`: A6, B1 and all 872 history records (about 4 a second) read and parse. **No write tested yet**: next, with the owner's OK, RTC "Set to PC time" first, then one calibration, SOC, a control command and an SN write; the tab by hand. Found: A5 is the "intermittent charge limit" (75–96 %), not SOC; SOC is set through the remaining capacity (A7).
+
 - **Calibration**:
   - Each item shows the live reading next to an "actual (measured)" input and a Calibrate button: pack voltage, cell reference, charge current, discharge current, zero current.
   - Capacity: remaining, full and design.

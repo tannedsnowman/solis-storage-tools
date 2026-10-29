@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,6 +11,10 @@ use pace_bms_repair::access_control::{AccessLevel, AccessSession, AccessStatus, 
 use pace_bms_repair::bootloader::{JobReporter, Repairer};
 use pace_bms_repair::firmware_file::{self, FirmwareCheck};
 use pace_bms_repair::live_data::{self, LiveData};
+use pace_bms_repair::pace_calibration::{
+    self, CalibrationTarget, CapacityInfo, ClockTime, ControlAction, HistoryRecord, SerialNumberKind,
+};
+use pace_bms_repair::pace_commands::{self, AnalogData};
 use pace_bms_repair::pace_settings::{self, GroupDescription, GroupWriteResult, SettingValues, WritePlan};
 use pace_bms_repair::settings_xml::{self, ImportedSettings};
 use pace_bms_repair::port_scanner::{self, BatteryState, Connection, FoundBattery, PortCandidate};
@@ -22,6 +26,9 @@ const RECORDINGS_FOLDER: &str = "PACE BMS Repair";
 const BACKUPS_FOLDER: &str = "backups";
 /// The pack needs a moment after A4 before it answers again.
 const RESTORE_DEFAULTS_SETTLE_TIME: Duration = Duration::from_secs(1);
+/// The pack needs a moment after a calibration before its readings settle.
+const CALIBRATION_SETTLE_TIME: Duration = Duration::from_millis(1500);
+const HISTORY_FOLDER: &str = "history";
 /// The poll thread checks this often whether it should stop or the interval changed.
 const POLL_SLEEP_STEP: Duration = Duration::from_millis(50);
 
@@ -69,6 +76,9 @@ struct AppState {
     settings_snapshot: Mutex<Option<SettingsSnapshot>>,
     /// The last imported XML: exports keep its layout. `None`: the built-in example.
     settings_xml_template: Mutex<Option<String>>,
+    /// The last history log read, for the CSV export.
+    history_records: Mutex<Vec<HistoryRecord>>,
+    is_history_read_cancelled: AtomicBool,
 }
 
 impl Default for AppState {
@@ -83,6 +93,8 @@ impl Default for AppState {
             access_session: Mutex::default(),
             settings_snapshot: Mutex::default(),
             settings_xml_template: Mutex::default(),
+            history_records: Mutex::default(),
+            is_history_read_cancelled: AtomicBool::new(false),
         }
     }
 }
@@ -627,6 +639,248 @@ async fn repair(app: AppHandle, port_name: String, file_name: String, bytes: Vec
     .map_err(|error| error.to_string())?
 }
 
+// --- Calibration and control ---
+
+#[derive(serde::Serialize)]
+struct CalibrationValues {
+    analog: AnalogData,
+    capacity: Option<CapacityInfo>,
+    clock: Option<ClockTime>,
+    problems: Vec<String>,
+}
+
+/// One write and what the pack reads for that item before and after it.
+#[derive(serde::Serialize)]
+struct BeforeAfter<T: serde::Serialize> {
+    title: String,
+    before: T,
+    after: T,
+}
+
+/// The connected pack with its app running (calibration and control need it).
+fn running_connection(connection: &mut Option<Connection>) -> Result<&mut Connection, String> {
+    connection
+        .as_mut()
+        .filter(|connection| connection.battery.state == BatteryState::AppRunning)
+        .ok_or_else(|| "not connected to a running pack".to_string())
+}
+
+/// "model SN … on COMx ADR n", for the log line of every write.
+fn describe_pack(connection: &Connection) -> String {
+    let battery = &connection.battery;
+    format!("{} SN {} on {} ADR {}", battery.model, battery.serial_number, battery.port_name, battery.address)
+}
+
+fn read_analog(connection: &mut Connection) -> Result<AnalogData, String> {
+    let address = connection.battery.address;
+    pace_commands::parse_analog(&pace_calibration::read_info(&mut connection.link, address, pace_commands::CID2_ANALOG, &[1])?)
+}
+
+/// Live readings, capacity (A6) and clock (B1); read-only.
+#[tauri::command]
+async fn read_calibration_values(app: AppHandle) -> Result<CalibrationValues, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut connection = state.connection.lock().unwrap();
+        let connection = running_connection(&mut connection)?;
+        let address = connection.battery.address;
+        let analog = read_analog(connection)?;
+        let mut problems = Vec::new();
+        let capacity = pace_calibration::read_capacity(&mut connection.link, address).map_err(|problem| problems.push(problem)).ok();
+        let clock = pace_calibration::read_clock(&mut connection.link, address).map_err(|problem| problems.push(problem)).ok();
+        Ok(CalibrationValues { analog, capacity, clock, problems })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Technician: checks the measured value against the live reading, WRITES the calibration, re-reads.
+#[tauri::command]
+async fn calibrate(app: AppHandle, target: CalibrationTarget, measured: i64) -> Result<BeforeAfter<i64>, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut connection = state.connection.lock().unwrap();
+        let connection = running_connection(&mut connection)?;
+        let before = read_analog(connection)?;
+        let info = pace_calibration::build_calibration_info(target, measured, &before)?;
+        let _ = app.emit("log", format!("Calibrating {} to {measured} on {}…", target.title(), describe_pack(connection)));
+        let address = connection.battery.address;
+        pace_calibration::send_write(&mut connection.link, address, target.cid2(), &info)?;
+        std::thread::sleep(CALIBRATION_SETTLE_TIME);
+        let after = read_analog(connection)?;
+        let report = BeforeAfter { title: target.title().into(), before: target.live_reading(&before), after: target.live_reading(&after) };
+        let _ = app.emit("log", format!("{}: {} → {}", report.title, report.before, report.after));
+        Ok(report)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Technician: WRITES remaining/full/design capacity (A7), or only the SOC when `state_of_charge_percent` is given.
+#[tauri::command]
+async fn write_capacity(
+    app: AppHandle,
+    capacity: Option<CapacityInfo>,
+    state_of_charge_percent: Option<u8>,
+) -> Result<BeforeAfter<CapacityInfo>, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut connection = state.connection.lock().unwrap();
+        let connection = running_connection(&mut connection)?;
+        let address = connection.battery.address;
+        let before = pace_calibration::read_capacity(&mut connection.link, address)?;
+        let new_capacity = match (capacity, state_of_charge_percent) {
+            (_, Some(percent)) => pace_calibration::capacity_for_state_of_charge(&before, percent)?,
+            (Some(capacity), None) => capacity,
+            (None, None) => return Err("nothing to write".into()),
+        };
+        let info = pace_calibration::build_capacity_info(&new_capacity)?;
+        let _ = app.emit("log", format!("Writing capacity (A7) {new_capacity:?} on {}…", describe_pack(connection)));
+        pace_calibration::send_write(&mut connection.link, address, pace_calibration::CID2_SET_CAPACITY, &info)?;
+        let after = pace_calibration::read_capacity(&mut connection.link, address)?;
+        let _ = app.emit("log", format!("Capacity: {before:?} → {after:?}"));
+        Ok(BeforeAfter { title: "Capacity".into(), before, after })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Technician: WRITES the pack clock (B2), then reads it back.
+#[tauri::command]
+async fn set_clock(app: AppHandle, time: ClockTime) -> Result<BeforeAfter<String>, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut connection = state.connection.lock().unwrap();
+        let connection = running_connection(&mut connection)?;
+        let address = connection.battery.address;
+        let info = pace_calibration::build_clock_info(&time)?;
+        let before = pace_calibration::read_clock(&mut connection.link, address).map_or_else(|problem| problem, |clock| clock.to_text());
+        let _ = app.emit("log", format!("Setting the clock to {} on {}…", time.to_text(), describe_pack(connection)));
+        pace_calibration::send_write(&mut connection.link, address, pace_calibration::CID2_SET_CLOCK, &info)?;
+        let after = pace_calibration::read_clock(&mut connection.link, address)?.to_text();
+        let _ = app.emit("log", format!("Clock: {before} → {after}"));
+        Ok(BeforeAfter { title: "Clock".into(), before, after })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Admin: WRITES one control command (MOSFETs, sleep, balancing, LED, buzzer, clear history).
+#[tauri::command]
+async fn run_control_action(app: AppHandle, action: ControlAction) -> Result<(), String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut connection = state.connection.lock().unwrap();
+        let connection = running_connection(&mut connection)?;
+        let address = connection.battery.address;
+        let (cid2, info) = action.request();
+        let _ = app.emit("log", format!("{} ({cid2:02X}) on {}…", action.title(), describe_pack(connection)));
+        pace_calibration::send_write(&mut connection.link, address, cid2, &info)?;
+        let _ = app.emit("log", format!("{}: accepted (RTN 0)", action.title()));
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Admin: WRITES the BMS SN (C3) or pack SN (C4), then reads both back (C2).
+#[tauri::command]
+async fn write_serial_number(app: AppHandle, kind: SerialNumberKind, serial_number: String) -> Result<FoundBattery, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut connection = state.connection.lock().unwrap();
+        let connection = running_connection(&mut connection)?;
+        let address = connection.battery.address;
+        let (cid2, info) = pace_calibration::build_serial_number_request(kind, &serial_number)?;
+        let _ = app.emit("log", format!("Writing {kind:?} SN {serial_number} ({cid2:02X}) on {}…", describe_pack(connection)));
+        pace_calibration::send_write(&mut connection.link, address, cid2, &info)?;
+        let (model, read_back) = live_data::read_model_and_serial_number(&mut connection.link, address)?;
+        let _ = app.emit("log", format!("Pack SN now reads {read_back}"));
+        connection.battery.model = model;
+        connection.battery.serial_number = read_back;
+        let _ = app.emit("connection", Some(connection.battery.clone()));
+        Ok(connection.battery.clone())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Reads the history log (A1, read-only); emits `history-record` per record.
+/// The port is held for one record at a time, so polling and Disconnect still get a turn.
+#[tauri::command]
+async fn read_history(app: AppHandle) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.is_history_read_cancelled.store(false, Ordering::SeqCst);
+        let pack_identity = |connection: &Connection| (connection.battery.port_name.clone(), connection.battery.address);
+        let started_on = pack_identity(running_connection(&mut state.connection.lock().unwrap())?);
+        let mut records = Vec::new();
+        let mut problem = None;
+        for index in 0..pace_calibration::MAXIMUM_HISTORY_RECORDS as u16 {
+            if state.is_history_read_cancelled.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut connection = state.connection.lock().unwrap();
+            let Ok(connection) = running_connection(&mut connection) else {
+                problem = Some("disconnected".to_string());
+                break;
+            };
+            if pack_identity(connection) != started_on {
+                problem = Some("another pack was selected".to_string());
+                break;
+            }
+            let address = connection.battery.address;
+            match pace_calibration::read_history_record(&mut connection.link, address, index) {
+                Ok(Some(record)) => {
+                    let _ = app.emit("history-record", &record);
+                    records.push(record);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    problem = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(problem) = &problem {
+            let _ = app.emit("log", format!("History read stopped: {problem}"));
+        }
+        let count = records.len();
+        *state.history_records.lock().unwrap() = records;
+        match problem {
+            Some(problem) if count == 0 => Err(problem),
+            _ => Ok(count),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn stop_history_read(state: State<AppState>) {
+    state.is_history_read_cancelled.store(true, Ordering::SeqCst);
+}
+
+/// Saves the last history read as `Documents\PACE BMS Repair\history\<SN>_history_<date>.csv`.
+#[tauri::command]
+fn export_history_csv(app: AppHandle, state: State<AppState>, utc_offset_minutes: i32) -> Result<String, String> {
+    let records = state.history_records.lock().unwrap();
+    if records.is_empty() {
+        return Err("read the history first".into());
+    }
+    let serial_number =
+        state.connection.lock().unwrap().as_ref().map(|connection| connection.battery.serial_number.clone()).unwrap_or_default();
+    let file_name = settings_file_name(&serial_number, "history", utc_offset_minutes).replace(".xml", ".csv");
+    let path = documents_folder(&app, HISTORY_FOLDER)?.join(file_name);
+    std::fs::write(&path, pace_calibration::history_csv(&records)).map_err(|error| format!("cannot save {}: {error}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -657,6 +911,15 @@ fn main() {
             restore_default_settings,
             export_settings_xml,
             import_settings_xml,
+            read_calibration_values,
+            calibrate,
+            write_capacity,
+            set_clock,
+            run_control_action,
+            write_serial_number,
+            read_history,
+            stop_history_read,
+            export_history_csv,
             check_firmware_file,
             repair
         ])
