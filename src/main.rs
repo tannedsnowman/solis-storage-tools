@@ -11,6 +11,7 @@ use pace_bms_repair::access_control::{AccessLevel, AccessSession, AccessStatus, 
 use pace_bms_repair::bootloader::{JobReporter, Repairer};
 use pace_bms_repair::firmware_file::{self, FirmwareCheck};
 use pace_bms_repair::live_data::{self, LiveData};
+use pace_bms_repair::low_voltage_rescue::{self, RescueBackup, RescuePlan};
 use pace_bms_repair::pace_calibration::{
     self, CalibrationTarget, CapacityInfo, ClockTime, ControlAction, HistoryRecord, SerialNumberKind,
 };
@@ -79,6 +80,8 @@ struct AppState {
     /// The last history log read, for the CSV export.
     history_records: Mutex<Vec<HistoryRecord>>,
     is_history_read_cancelled: AtomicBool,
+    /// The rescue the user is looking at in the confirm box; the write uses exactly this plan.
+    pending_rescue: Mutex<Option<PendingRescue>>,
 }
 
 impl Default for AppState {
@@ -95,6 +98,7 @@ impl Default for AppState {
             settings_xml_template: Mutex::default(),
             history_records: Mutex::default(),
             is_history_read_cancelled: AtomicBool::new(false),
+            pending_rescue: Mutex::default(),
         }
     }
 }
@@ -250,6 +254,7 @@ fn record_csv_row(app: &AppHandle, state: &AppState, live: &LiveData) {
 fn close_connections(app: &AppHandle, state: &AppState) {
     stop_polling(state);
     *state.settings_snapshot.lock().unwrap() = None;
+    *state.pending_rescue.lock().unwrap() = None;
     state.unchosen_connections.lock().unwrap().clear();
     if state.connection.lock().unwrap().take().is_some() {
         let _ = app.emit("connection", None::<FoundBattery>);
@@ -446,9 +451,13 @@ fn settings_file_name(serial_number: &str, label: &str, utc_offset_minutes: i32)
             other => Some(other),
         })
         .collect();
+    format!("{}_{label}_{stamp}.xml", file_name_serial_number(serial_number))
+}
+
+/// The SN as it starts every file name: letters and digits only, "pack" if there is none.
+fn file_name_serial_number(serial_number: &str) -> String {
     let serial_number: String = serial_number.chars().filter(char::is_ascii_alphanumeric).collect();
-    let serial_number = if serial_number.is_empty() { "pack".to_string() } else { serial_number };
-    format!("{serial_number}_{label}_{stamp}.xml")
+    if serial_number.is_empty() { "pack".to_string() } else { serial_number }
 }
 
 /// Saves the pack's settings as they were last read, before anything is written.
@@ -596,6 +605,213 @@ fn import_settings_xml(state: State<AppState>, document: String) -> Result<Impor
     let imported = settings_xml::import_values(&document)?;
     *state.settings_xml_template.lock().unwrap() = Some(document);
     Ok(imported)
+}
+
+// --- Low-voltage rescue ---
+
+/// A rescue plan shown in the confirm box, and the pack and group values it was made from.
+struct PendingRescue {
+    port_name: String,
+    address: u8,
+    serial_number: String,
+    old_infos: BTreeMap<String, Vec<u8>>,
+    plan: RescuePlan,
+}
+
+#[derive(serde::Serialize)]
+struct RescuePreview {
+    pack: String,
+    plan: RescuePlan,
+}
+
+#[derive(serde::Serialize)]
+struct RescueStatus {
+    backup_path: String,
+    saved_at: String,
+    restore_above_cell_voltage_mv: u32,
+    restore_above_pack_voltage_mv: u32,
+}
+
+#[derive(serde::Serialize)]
+struct LimitsWriteReport {
+    backup_path: String,
+    results: Vec<GroupWriteResult>,
+    /// Every group was written and read back the same.
+    is_complete: bool,
+}
+
+const RESTORED_SUFFIX: &str = "_restored.json";
+
+/// The newest `backups/<SN>_rescue_*.json` that has not been restored yet.
+fn find_active_rescue_backup(app: &AppHandle, serial_number: &str) -> Option<(std::path::PathBuf, RescueBackup)> {
+    let prefix = format!("{}_rescue_", file_name_serial_number(serial_number));
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(documents_folder(app, BACKUPS_FOLDER).ok()?)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            name.starts_with(&prefix) && name.ends_with(".json") && !name.ends_with(RESTORED_SUFFIX)
+        })
+        .collect();
+    paths.sort();
+    let path = paths.pop()?;
+    let backup = RescueBackup::from_json(&std::fs::read_to_string(&path).ok()?).ok()?;
+    Some((path, backup))
+}
+
+fn connected_serial_number(state: &AppState) -> Option<String> {
+    state.connection.lock().unwrap().as_ref().map(|connection| connection.battery.serial_number.clone())
+}
+
+fn lowest_cell_voltage_mv(live: &LiveData) -> Result<u16, String> {
+    live.analog.cell_voltages_mv.get(live.lowest_cell_index).copied().ok_or_else(|| "the pack reported no cells".to_string())
+}
+
+/// Every write was accepted and read back the same.
+fn is_every_write_good(results: &[GroupWriteResult], planned_count: usize) -> bool {
+    results.len() == planned_count && results.iter().all(|result| result.problem.is_none() && result.does_read_back_match)
+}
+
+/// A "group: outcome" log line for one write.
+fn log_write_result(app: &AppHandle, result: &GroupWriteResult) {
+    let outcome = match (&result.problem, result.does_read_back_match) {
+        (None, true) => "written, read-back matches".to_string(),
+        (Some(problem), _) => problem.clone(),
+        (None, false) => "read-back differs".to_string(),
+    };
+    let _ = app.emit("log", format!("{}: {outcome}", result.title));
+}
+
+/// Reads the live values and the under-voltage groups (read-only) and works out the rescue limits.
+#[tauri::command]
+async fn plan_low_voltage_rescue(app: AppHandle) -> Result<RescuePreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if find_active_rescue_backup(&app, &connected_serial_number(&state).unwrap_or_default()).is_some() {
+            return Err("Rescue limits are already active on this pack: restore the normal limits first.".into());
+        }
+        let mut connection = state.connection.lock().unwrap();
+        let connection = running_connection(&mut connection)?;
+        let address = connection.battery.address;
+        let live = live_data::read_live_data(&mut connection.link, address)?;
+        let old_infos = low_voltage_rescue::read_rescue_groups(&mut connection.link, address)?;
+        let plan = low_voltage_rescue::plan_rescue(lowest_cell_voltage_mv(&live)?, live.analog.pack_voltage_mv, &old_infos)?;
+        *state.pending_rescue.lock().unwrap() = Some(PendingRescue {
+            port_name: connection.battery.port_name.clone(),
+            address,
+            serial_number: connection.battery.serial_number.clone(),
+            old_infos,
+            plan: plan.clone(),
+        });
+        Ok(RescuePreview { pack: describe_pack(connection), plan })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Technician: saves the old limits as JSON, then WRITES the planned rescue limits in order.
+#[tauri::command]
+async fn run_low_voltage_rescue(app: AppHandle, utc_offset_minutes: i32) -> Result<LimitsWriteReport, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let pending = state.pending_rescue.lock().unwrap().take().ok_or("work out the rescue first")?;
+        let mut connection = state.connection.lock().unwrap();
+        let connection = running_connection(&mut connection)?;
+        let battery = connection.battery.clone();
+        if (&battery.port_name, battery.address, &battery.serial_number) != (&pending.port_name, pending.address, &pending.serial_number) {
+            return Err("a different pack is connected now: nothing written".into());
+        }
+        // The limits must still be what the plan was made from.
+        if low_voltage_rescue::read_rescue_groups(&mut connection.link, battery.address)? != pending.old_infos {
+            return Err("the limits changed since the rescue was worked out: nothing written".into());
+        }
+        let unix_seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64);
+        let backup = RescueBackup::new(
+            &pending.plan,
+            &pending.old_infos,
+            &battery.serial_number,
+            &battery.model,
+            &battery.port_name,
+            &live_data::format_timestamp(unix_seconds, utc_offset_minutes),
+        )?;
+        let file_name = settings_file_name(&battery.serial_number, "rescue", utc_offset_minutes).replace(".xml", ".json");
+        let path = documents_folder(&app, BACKUPS_FOLDER)?.join(file_name);
+        std::fs::write(&path, backup.to_json()).map_err(|error| format!("cannot save the backup {} ({error}): nothing written", path.display()))?;
+        let backup_path = path.display().to_string();
+        let _ = app.emit("log", format!("Rescue on {}: old limits saved to {backup_path}", describe_pack(connection)));
+        let results =
+            low_voltage_rescue::write_in_order(&mut connection.link, battery.address, &pending.plan.changes, |result| log_write_result(&app, result));
+        let is_complete = is_every_write_good(&results, pending.plan.changes.len());
+        // The first write failed and the read-back shows the pack unchanged: no rescue is active.
+        let mut backup_path = backup_path;
+        if let [first_result] = results.as_slice() {
+            if !first_result.is_accepted && first_result.read_back_info.as_ref() == Some(&pending.plan.changes[0].old_info) {
+                let _ = std::fs::remove_file(&path);
+                backup_path = String::new();
+            }
+        }
+        // The Settings tab must read again before it can write.
+        *state.settings_snapshot.lock().unwrap() = None;
+        Ok(LimitsWriteReport { backup_path, results, is_complete })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The rescue backup of the connected pack that still needs a restore (no serial I/O).
+#[tauri::command]
+fn get_rescue_status(app: AppHandle, state: State<AppState>) -> Option<RescueStatus> {
+    let (path, backup) = find_active_rescue_backup(&app, &connected_serial_number(&state)?)?;
+    Some(RescueStatus {
+        backup_path: path.display().to_string(),
+        saved_at: backup.saved_at,
+        restore_above_cell_voltage_mv: backup.restore_above_cell_voltage_mv,
+        restore_above_pack_voltage_mv: backup.restore_above_pack_voltage_mv,
+    })
+}
+
+/// Technician: once the pack is charged above the original recover values, WRITES the saved limits back.
+#[tauri::command]
+async fn restore_normal_limits(app: AppHandle) -> Result<LimitsWriteReport, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut connection = state.connection.lock().unwrap();
+        let connection = running_connection(&mut connection)?;
+        let (path, backup) = find_active_rescue_backup(&app, &connection.battery.serial_number).ok_or("no rescue backup for this pack")?;
+        let address = connection.battery.address;
+        let live = live_data::read_live_data(&mut connection.link, address)?;
+        let lowest_cell_mv = lowest_cell_voltage_mv(&live)?;
+        if !backup.is_restore_allowed(lowest_cell_mv, live.analog.pack_voltage_mv) {
+            return Err(format!(
+                "Charge first: the lowest cell must be above {:.3} V and the pack above {:.2} V (now {:.3} V, {:.2} V).",
+                backup.restore_above_cell_voltage_mv as f64 / 1000.0,
+                backup.restore_above_pack_voltage_mv as f64 / 1000.0,
+                lowest_cell_mv as f64 / 1000.0,
+                live.analog.pack_voltage_mv as f64 / 1000.0
+            ));
+        }
+        let current_infos = low_voltage_rescue::read_rescue_groups(&mut connection.link, address)?;
+        let changes = low_voltage_rescue::plan_restore(&backup.original_infos()?, &current_infos)?;
+        let _ = app.emit("log", format!("Restoring the normal limits on {} from {}", describe_pack(connection), path.display()));
+        let results = low_voltage_rescue::write_in_order(&mut connection.link, address, &changes, |result| log_write_result(&app, result));
+        let is_complete = is_every_write_good(&results, changes.len());
+        let mut backup_path = path.display().to_string();
+        if is_complete {
+            // Renamed, so the banner no longer shows for this pack.
+            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().replace(".json", RESTORED_SUFFIX);
+            let restored_path = path.with_file_name(file_name);
+            if std::fs::rename(&path, &restored_path).is_ok() {
+                backup_path = restored_path.display().to_string();
+            }
+            let _ = app.emit("log", "Normal limits restored.");
+        }
+        *state.settings_snapshot.lock().unwrap() = None;
+        Ok(LimitsWriteReport { backup_path, results, is_complete })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// The model of the connected pack, if its app is running (a pack in the bootloader cannot say).
@@ -920,6 +1136,10 @@ fn main() {
             read_history,
             stop_history_read,
             export_history_csv,
+            plan_low_voltage_rescue,
+            run_low_voltage_rescue,
+            get_rescue_status,
+            restore_normal_limits,
             check_firmware_file,
             repair
         ])

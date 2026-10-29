@@ -4,6 +4,7 @@ pub mod access_control;
 pub mod bootloader;
 pub mod firmware_file;
 pub mod live_data;
+pub mod low_voltage_rescue;
 pub mod pace_calibration;
 pub mod pace_commands;
 pub mod pace_frame;

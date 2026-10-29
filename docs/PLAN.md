@@ -156,6 +156,8 @@ The protocol modules contain no Tauri types, so they can be tested with `cargo t
 
 ### 7. Low-voltage rescue (one click)
 
+**Status: Done 2026-10-29.** `src/low_voltage_rescue.rs` (calculation, JSON backup, restore plan; 7 unit tests on the fixtures, incl. our rules holding after every single write in both orders), the Live-tab button, confirm box, yellow banner and Restore (Technician). Write order: A8 → 30 → 32 → D2 → D6, restore in reverse; a write stops at the first failure. Changes from the plan: 1st-level cell protect floor is 2.05 V (so the 2nd level fits at 2.00 V), so the refusal is below **2.15 V**, not 2.10 V; values only ever go down; Restore also needs the pack above its original recover. Read-only on COM7 (`cargo run --example rescue_plan -- COM7 [9600 1 2600]`): the healthy pack (3.205 V) is refused "no rescue needed"; an assumed 2.6 V cell gives the plan shown in the test. **Not yet tested on a battery** (needs a low pack and the owner's OK): the writes, the restore, the banner after a reconnect.
+
 **Why**: a deep-discharged pack trips under-voltage protection, shuts down or sleeps, and can't be woken to charge. This lowers the limits **below the present voltage** so the pack stays awake long enough for the user to charge it. Then it puts the limits back.
 
 **Button**: "Low battery rescue" on the Live tab (Technician level).

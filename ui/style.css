@@ -114,3 +114,5 @@ dialog.wide { width: 620px; }
 #calibration-table .result.failed { color: var(--danger); }
 .control-label { width: 130px; color: var(--muted); }
 #history-table td:last-child { color: var(--danger); }
+.rescue-banner { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; background: var(--warning); color: #fff; font-weight: 600; }
+.rescue-banner button { font-weight: 600; }

@@ -694,7 +694,7 @@ pub fn plan_write(infos: &BTreeMap<String, Vec<u8>>, values: &SettingValues) -> 
 // --- Serial: read and write groups ---
 
 /// Sends a read (up to `READ_ATTEMPTS` times) and returns the INFO of an RTN 0 reply.
-fn read_group_info(link: &mut SerialLink, address: u8, group: &SettingGroup) -> Result<Vec<u8>, String> {
+pub fn read_group_info(link: &mut SerialLink, address: u8, group: &SettingGroup) -> Result<Vec<u8>, String> {
     let mut problem = String::from("no reply");
     for _ in 0..READ_ATTEMPTS {
         let (_raw, frame) = link.request_pace(address, group.read_cid2, &[], READ_REPLY_TIMEOUT);

@@ -2139,6 +2139,7 @@ name = "pace-bms-repair"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "serialport",
  "sha2",
  "tauri",

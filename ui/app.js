@@ -58,6 +58,7 @@ function showConnection(battery) {
   if (isNewBattery || !battery) resetSettingsView();
   if (isNewBattery || !battery) resetCalibrationView();
   showLiveAvailability();
+  refreshRescueStatus().catch(error => log("Error: " + error));
   const isConnected = battery !== null;
   connectButton.hidden = isConnected;
   disconnectButton.hidden = !isConnected;
@@ -508,6 +509,7 @@ function showLiveData(live) {
   renderAlarms();
   drawChart();
   showCalibrationReadings(live.analog);
+  updateRescueBanner();
 }
 
 function showLiveError(problem) {
@@ -1208,6 +1210,7 @@ function showAccess(status) {
     button.disabled = !allowed || busyButtons.has(button);
     button.title = allowed ? "" : `Unlock to use (${requiredLevel})`;
   }
+  updateRescueBanner();
 }
 
 function setButtonBusy(button, isBusy) {
@@ -1326,6 +1329,95 @@ repairButton.onclick = async () => {
     log("Error: " + error);
   }
   setButtonBusy(repairButton, false);
+};
+
+// --- Low-voltage rescue ---
+
+const rescueStartButton = element("rescue-start");
+const rescueBanner = element("rescue-banner");
+const rescueRestoreButton = element("rescue-restore");
+/** The rescue backup of the connected pack that still needs a restore, or null. */
+let rescueStatus = null;
+
+function formatVolts(millivolts, decimals) {
+  return (millivolts / 1000).toFixed(decimals) + " V";
+}
+
+function describeRestoreTarget(status) {
+  return `lowest cell above ${formatVolts(status.restore_above_cell_voltage_mv, 3)} and pack above ${formatVolts(status.restore_above_pack_voltage_mv, 2)}`;
+}
+
+function isChargedEnoughToRestore() {
+  if (!rescueStatus || !lastLiveData) return false;
+  const lowestCellVoltage_mV = lastLiveData.analog.cell_voltages_mv[lastLiveData.lowest_cell_index];
+  return lowestCellVoltage_mV > rescueStatus.restore_above_cell_voltage_mv
+    && lastLiveData.analog.pack_voltage_mv > rescueStatus.restore_above_pack_voltage_mv;
+}
+
+/** Shows the yellow banner while rescue limits are active; Restore is greyed out until the pack is charged. */
+function updateRescueBanner() {
+  rescueBanner.hidden = rescueStatus === null;
+  if (!rescueStatus) return;
+  const isReady = isChargedEnoughToRestore();
+  element("rescue-banner-text").textContent = isReady
+    ? `Rescue limits active (since ${rescueStatus.saved_at}). The pack is charged: restore the normal limits now.`
+    : `Rescue limits active (since ${rescueStatus.saved_at}): charge the battery, then restore after charging (${describeRestoreTarget(rescueStatus)}).`;
+  const isTechnician = isAllowed("Technician");
+  rescueRestoreButton.disabled = !isReady || !isTechnician || busyButtons.has(rescueRestoreButton);
+  rescueRestoreButton.title = !isTechnician ? "Unlock to use (Technician)" : isReady ? "" : "Charge first: " + describeRestoreTarget(rescueStatus);
+}
+
+/** Looks for a rescue backup of the connected pack (no serial I/O). */
+async function refreshRescueStatus() {
+  rescueStatus = connectedBattery?.state === "AppRunning" ? await invoke("get_rescue_status") : null;
+  updateRescueBanner();
+}
+
+function describeWriteFailure(report) {
+  const failed = report.results.find(result => result.problem || !result.does_read_back_match);
+  return failed ? `${failed.title}: ${failed.problem ?? "read-back differs"}` : "not every group was written";
+}
+
+rescueStartButton.onclick = async () => {
+  if (connectedBattery?.state !== "AppRunning") return log("Connect to a running pack first.");
+  setButtonBusy(rescueStartButton, true);
+  try {
+    const { pack, plan } = await invoke("plan_low_voltage_rescue");
+    const rows = plan.changes.flatMap(change => change.field_changes.map(fieldChange => [
+      `${change.title}: ${fieldChange.label}`, `${fieldChange.old_value.toFixed(3)} ${fieldChange.unit}`, `${fieldChange.new_value.toFixed(3)} ${fieldChange.unit}`,
+    ]));
+    const note = `Now: lowest cell ${formatVolts(plan.lowest_cell_voltage_mv, 3)}, pack ${formatVolts(plan.pack_voltage_mv, 2)}. `
+      + "The old limits are saved first, then each group is written in this order and read back. "
+      + `Charge the battery now. Press Restore normal limits when the ${describeRestoreTarget(plan)}.`;
+    const isConfirmed = await askSettingsConfirmation(`Low battery rescue on ${pack}?`, rows, note, "Write rescue limits");
+    if (!isConfirmed) return log("Rescue cancelled.");
+    const report = await invoke("run_low_voltage_rescue", { utcOffsetMinutes: utcOffsetMinutes() });
+    log(report.is_complete
+      ? `Rescue limits written and read back. Charge the battery now. Old limits: ${report.backup_path}`
+      : `Rescue stopped: ${describeWriteFailure(report)}. ${report.backup_path ? "Old limits: " + report.backup_path : "Nothing was changed."}`);
+  } catch (error) {
+    log("Rescue: " + error);
+  } finally {
+    setButtonBusy(rescueStartButton, false);
+    await refreshRescueStatus().catch(error => log("Error: " + error));
+  }
+};
+
+rescueRestoreButton.onclick = async () => {
+  if (!rescueStatus) return;
+  const isConfirmed = await askSettingsConfirmation("Restore the normal limits?", [],
+    `Writes back the limits saved in ${rescueStatus.backup_path}, in reverse order, each read back.`, "Restore");
+  if (!isConfirmed) return log("Restore cancelled.");
+  setButtonBusy(rescueRestoreButton, true);
+  try {
+    const report = await invoke("restore_normal_limits");
+    log(report.is_complete ? "Normal limits restored and read back." : `Restore stopped: ${describeWriteFailure(report)}. Press Restore again.`);
+  } catch (error) {
+    log("Restore: " + error);
+  } finally {
+    setButtonBusy(rescueRestoreButton, false);
+    await refreshRescueStatus().catch(error => log("Error: " + error));
+  }
 };
 
 refreshPorts();

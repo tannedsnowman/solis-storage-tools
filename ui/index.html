@@ -41,6 +41,12 @@
     </details>
   </div>
 
+  <div id="rescue-banner" class="rescue-banner" hidden>
+    <span id="rescue-banner-text"></span>
+    <span class="spacer"></span>
+    <button id="rescue-restore" data-access="technician">Restore normal limits</button>
+  </div>
+
   <nav class="tabs">
     <button class="tab active" data-tab="live">Live</button>
     <button class="tab" data-tab="settings">Settings</button>
@@ -57,6 +63,7 @@
         <span class="spacer"></span>
         <input id="csv-name" type="text" title="CSV file name (saved in Documents\PACE BMS Repair)">
         <button id="csv-record">Record CSV</button>
+        <button id="rescue-start" data-access="technician" title="Lower the under-voltage limits so a flat pack stays awake to charge">Low battery rescue</button>
       </div>
 
       <div class="tiles">
