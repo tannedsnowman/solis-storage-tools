@@ -980,15 +980,41 @@ listen("cell-limits", event => {
 listen("csv-recording", event => showCsvRecording(event.payload));
 element("refresh").onclick = refreshPorts;
 
+const firmwareCheckList = element("firmware-checks");
+
+/** Shows the file checks as a green/red list; OTA files are unwrapped, anything unsafe is refused. */
+async function showFirmwareChecks() {
+  firmwareCheckList.innerHTML = "";
+  const file = fileInput.files[0];
+  if (!file) return null;
+  const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+  const check = await invoke("check_firmware_file", { fileName: file.name, bytes });
+  for (const item of check.items) {
+    const row = document.createElement("li");
+    row.className = item.is_ok ? "ok" : "refused";
+    row.textContent = `${item.is_ok ? "✓" : "✗"} ${item.name}: ${item.detail}`;
+    firmwareCheckList.appendChild(row);
+  }
+  const summary = document.createElement("li");
+  summary.className = check.is_usable ? "ok" : "refused";
+  summary.textContent = check.is_usable
+    ? `Usable: ${check.image_length} bytes to send, version ${check.version ?? "?"}, SHA-256 ${check.image_sha256}`
+    : "Refused: this file will not be sent.";
+  firmwareCheckList.appendChild(summary);
+  return { check, bytes };
+}
+
+fileInput.onchange = () => showFirmwareChecks().catch(error => log("Error: " + error));
+
 repairButton.onclick = async () => {
   const file = fileInput.files[0];
   if (!portSelect.value || !file) return log("Pick a COM port and an app file first.");
-  if (file.name.toUpperCase().includes("OTA")) return log("That is an OTA file. Use the non-OTA .bin (no header).");
   setButtonBusy(repairButton, true);
   try {
+    const { check, bytes } = await showFirmwareChecks();
+    if (!check.is_usable) throw "file refused, nothing sent (see the red lines).";
     log(`File: ${file.name}`);
-    const image = Array.from(new Uint8Array(await file.arrayBuffer()));
-    await invoke("repair", { portName: portSelect.value, image });
+    await invoke("repair", { portName: portSelect.value, fileName: file.name, bytes });
   } catch (error) {
     log("Error: " + error);
   }

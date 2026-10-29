@@ -17,7 +17,7 @@ One small Tauri exe that anyone can send around and use to:
 - **Settings tab**: Read all (19 groups, read-only), edit with our own limits and ordering rules, Write changes (Technician: confirm box, backup XML in `Documents\PACE BMS Repairackups\`, only the changed groups, read-back per group), Export/Import XML in the PBmsTools format, Restore defaults (Admin, backup first). Reading tested with `cargo run --example settings -- COM7`; one write tested on COM7 (sleep delay 30 → 31 → 30, read-back matched).
 - **Padlock** (top bar): one unlock for the whole app (Technician 123456 / Admin 888888 by default, changeable; only salted hashes are stored in `passwords.txt` in the app config folder). Locks after 30 min without use. Repair needs Admin.
 - Tabs: Live, Settings, Recovery, Log.
-- Recovery: Pick a COM port and the .bin, press Repair. It finds the bootloader baud rate (57600, then 19200, then 9600), sends 0x62/0x63/0x64, and if the first block fails with status 2 it runs the "unstick" routine, then retries (3 tries).
+- Recovery: Pick a COM port and the .bin (plain or OTA: an OTA file is unwrapped after its two CRC-16/Modbus checks, otherwise refused; a green/red checklist shows every check), press Repair. It finds the bootloader baud rate (57600, then 19200, then 9600), sends 0x62/0x63/0x64, and if the first block fails with status 2 it runs the "unstick" routine, then retries (3 tries).
 - Builds to a 3.3 MB exe. The window opens. **It hasn't been tested on a battery yet**; the same flow in Python ([reference/bms_upgrade.py](../reference/bms_upgrade.py)) recovered the battery on 2026-10-29.
 
 ## The recovery story (why "unstick" exists)

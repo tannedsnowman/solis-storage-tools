@@ -175,6 +175,8 @@ The protocol modules contain no Tauri types, so they can be tested with `cargo t
 
 ### 8. Safer firmware update
 
+**File checks done early (2026-10-29), the update itself is not built yet.** `src/firmware_file.rs` (13 unit tests) unwraps OTA files only when the header length, the header CRC-16/Modbus of the image and the trailer CRC-16/Modbus of header+image all match; anything else is refused. The Recovery tab now shows the checklist and Repair sends only the unwrapped image. `cargo run --example firmware_check` on the real files: the 5 kWh OTA 1.69-TEST and 1.70 files pass, and both OTA files (5 and 10 kWh) unwrap to exactly the plain .bin; the 10 kWh file is refused for the 5 kWh pack (model 52347 vs 52488). RAM for the stack-pointer check is 0x2000_0000–0x2002_4000 (144 KB; the files use 0x2002_1508), not 0x2001_FFFF.
+
 **Before anything is sent** (`firmware_file.rs`; the result shows as a green/red checklist):
 
 1. **File type**: detect an OTA file by its 0x100-byte header ("BMS…").
@@ -271,7 +273,7 @@ Notes: [protocol/can-protocol.md](protocol/can-protocol.md). On CAN the pack spe
 
 ## Research still needed (read the decompiled code, no battery writes)
 
-- The OTA trailer CRC type, and the OTA header layout (`upg_V1.1.1`).
+- ~~The OTA trailer CRC type, and the OTA header layout~~: solved 2026-10-29, see `src/firmware_file.rs`.
 - The binary handshake challenge (`BuildExpectedEncryption`), which is needed only if the probe shows the pack demands it.
 - The full OT057 13-byte layouts, if Step 0 shows this pack uses them.
 - Whether the bootloader accepts a 0x63 resume at an offset other than 0. Read it from the PACE upgrade tool; if that tool never does it, test only on the owner's OK.

@@ -104,3 +104,6 @@ th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--bord
 .problem-list { margin: 0; padding: 0; list-style: none; color: var(--danger); display: flex; flex-direction: column; gap: 2px; }
 dialog.wide { width: 620px; }
 #settings-confirm-table td:nth-child(3) { font-weight: 700; }
+.firmware-checks { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
+.firmware-checks .ok { color: var(--accent); }
+.firmware-checks .refused { color: var(--danger); font-weight: 600; }

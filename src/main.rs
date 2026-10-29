@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pace_bms_repair::access_control::{AccessLevel, AccessSession, AccessStatus, PasswordStore};
 use pace_bms_repair::bootloader::{JobReporter, Repairer};
+use pace_bms_repair::firmware_file::{self, FirmwareCheck};
 use pace_bms_repair::live_data::{self, LiveData};
 use pace_bms_repair::pace_settings::{self, GroupDescription, GroupWriteResult, SettingValues, WritePlan};
 use pace_bms_repair::settings_xml::{self, ImportedSettings};
@@ -585,15 +586,42 @@ fn import_settings_xml(state: State<AppState>, document: String) -> Result<Impor
     Ok(imported)
 }
 
+/// The model of the connected pack, if its app is running (a pack in the bootloader cannot say).
+fn connected_pack_model(state: &AppState) -> Option<String> {
+    let connection = state.connection.lock().unwrap();
+    connection
+        .as_ref()
+        .filter(|connection| connection.battery.state == BatteryState::AppRunning && !connection.battery.model.is_empty())
+        .map(|connection| connection.battery.model.clone())
+}
+
+/// The file checks (read-only): OTA unwrap, vector table, size, version, model.
 #[tauri::command]
-async fn repair(app: AppHandle, port_name: String, image: Vec<u8>) -> Result<bool, String> {
+fn check_firmware_file(state: State<AppState>, file_name: String, bytes: Vec<u8>) -> FirmwareCheck {
+    firmware_file::check_firmware_file(&file_name, &bytes, connected_pack_model(&state).as_deref())
+}
+
+/// Admin: checks the file again, then sends only the plain image (an OTA wrapper is removed first).
+#[tauri::command]
+async fn repair(app: AppHandle, port_name: String, file_name: String, bytes: Vec<u8>) -> Result<bool, String> {
     require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
+    let check = firmware_file::check_firmware_file(&file_name, &bytes, connected_pack_model(&app.state::<AppState>()).as_deref());
+    if !check.is_usable {
+        let problems: Vec<String> = check.items.iter().filter(|item| !item.is_ok).map(|item| format!("{}: {}", item.name, item.detail)).collect();
+        return Err(format!("file refused, nothing sent. {}", problems.join("; ")));
+    }
     tauri::async_runtime::spawn_blocking(move || {
         // The recovery opens the port itself, so let go of it first.
         close_connections(&app, &app.state::<AppState>());
         let reporter = EventReporter { app };
-        reporter.log(&format!("File: {} bytes", image.len()));
-        Repairer::new(&reporter, port_name).run(&image)
+        reporter.log(&format!(
+            "File: {file_name}, {:?}, sending {} bytes, version {}, SHA-256 {}",
+            check.kind,
+            check.image.len(),
+            check.version.as_deref().unwrap_or("?"),
+            check.image_sha256
+        ));
+        Repairer::new(&reporter, port_name).run(&check.image)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -629,6 +657,7 @@ fn main() {
             restore_default_settings,
             export_settings_xml,
             import_settings_xml,
+            check_firmware_file,
             repair
         ])
         .run(tauri::generate_context!())
