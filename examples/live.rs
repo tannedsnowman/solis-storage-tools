@@ -1,8 +1,8 @@
 //! Read-only: polls a pack a few times with the Live tab's round (0x42 + 0x44) and prints it.
 //! Usage: `cargo run --example live -- COM7 [baud] [rounds]`
 
-use pace_bms_repair::live_data;
-use pace_bms_repair::serial_link::SerialLink;
+use solis_storage_tools::live_data;
+use solis_storage_tools::serial_link::SerialLink;
 
 fn main() -> Result<(), String> {
     let mut arguments = std::env::args().skip(1);

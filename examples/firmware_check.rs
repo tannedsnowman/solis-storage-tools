@@ -4,7 +4,7 @@
 //! With `--plain-copy <file.bin>` as the first file argument's partner, it also compares the unwrapped
 //! OTA image with that plain file.
 
-use pace_bms_repair::firmware_file;
+use solis_storage_tools::firmware_file;
 
 fn main() -> Result<(), String> {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();

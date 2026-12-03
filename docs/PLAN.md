@@ -1,4 +1,4 @@
-# Implementation plan: PACE BMS Repair → a better PbmsTools (2026-10-29)
+# Implementation plan: Solis Storage Tools → a better PbmsTools (2026-10-29)
 
 ## Context
 

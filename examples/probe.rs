@@ -9,8 +9,8 @@
 
 use std::time::Duration;
 
-use pace_bms_repair::pace_frame::{self, bytes_to_hex};
-use pace_bms_repair::serial_link::SerialLink;
+use solis_storage_tools::pace_frame::{self, bytes_to_hex};
+use solis_storage_tools::serial_link::SerialLink;
 
 const PACK_NUMBER: u8 = 0x01;
 const READ_COMMANDS: [u8; 28] = [

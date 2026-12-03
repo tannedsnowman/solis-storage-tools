@@ -6,9 +6,9 @@
 //! It refuses if the pack's SN is not the expected one, or if our checks find a problem.
 //! It reads all groups, writes only the group of that field, then reads it back.
 
-use pace_bms_repair::live_data;
-use pace_bms_repair::pace_settings;
-use pace_bms_repair::serial_link::SerialLink;
+use solis_storage_tools::live_data;
+use solis_storage_tools::pace_settings;
+use solis_storage_tools::serial_link::SerialLink;
 
 const BAUD_RATE: u32 = 9600;
 const ADDRESS: u8 = 1;

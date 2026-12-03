@@ -10,11 +10,11 @@
 
 use std::time::Duration;
 
-use pace_bms_repair::live_data;
-use pace_bms_repair::pace_calibration::{self, CalibrationTarget, ClockTime, SerialNumberKind};
-use pace_bms_repair::pace_commands;
-use pace_bms_repair::pace_frame;
-use pace_bms_repair::serial_link::SerialLink;
+use solis_storage_tools::live_data;
+use solis_storage_tools::pace_calibration::{self, CalibrationTarget, ClockTime, SerialNumberKind};
+use solis_storage_tools::pace_commands;
+use solis_storage_tools::pace_frame;
+use solis_storage_tools::serial_link::SerialLink;
 
 const BAUD_RATE: u32 = 9600;
 const ADDRESS: u8 = 1;

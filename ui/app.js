@@ -72,18 +72,65 @@ new MutationObserver(scheduleScrollHintUpdate).observe(document.body, { childLis
 
 for (const tab of document.querySelectorAll(".tab")) tab.onclick = () => showTab(tab.dataset.tab);
 
-function describePort(port) {
-  return port.description ? `${port.port_name} - ${port.description}` : port.port_name;
+/** Every port the app has seen this session: name -> description. Windows drops a port from the
+ *  list while it is open or while its adapter is away, so a port is never taken off this list. */
+const knownPorts = new Map();
+/** The ports the last `list_ports` enumerated; the others are labelled "not there now". */
+let presentPortNames = new Set();
+/** True once the user picks a port in Advanced by hand, so connecting stops moving it. */
+let hasPickedPortByHand = false;
+
+function describePort(portName) {
+  const description = knownPorts.get(portName) || "";
+  const note = presentPortNames.has(portName) ? "" : "not there now";
+  const parts = [description, note].filter(Boolean).join(", ");
+  return parts ? `${portName} - ${parts}` : portName;
+}
+
+/** Adds a port to the list; returns true if it had not been seen before. */
+function rememberPort(portName, description) {
+  if (!portName) return false;
+  const isNew = !knownPorts.has(portName);
+  if (isNew || description) knownPorts.set(portName, description || knownPorts.get(portName) || "");
+  return isNew;
+}
+
+function fillPortSelects() {
+  for (const select of [portSelect, manualPortSelect]) {
+    const previousValue = select.value;
+    select.innerHTML = "";
+    if (select === manualPortSelect) select.add(new Option("Every port", ""));
+    for (const portName of knownPorts.keys()) select.add(new Option(describePort(portName), portName));
+    select.value = previousValue;
+  }
 }
 
 async function refreshPorts() {
   const ports = await invoke("list_ports");
-  for (const select of [portSelect, manualPortSelect]) {
-    const previousValue = select.value;
-    select.innerHTML = "";
-    for (const port of ports) select.add(new Option(describePort(port), port.port_name));
-    if (previousValue) select.value = previousValue;
-  }
+  presentPortNames = new Set(ports.map(port => port.port_name));
+  for (const port of ports) rememberPort(port.port_name, port.description);
+  fillPortSelects();
+  // "Every port" is there to be chosen, not to be the opening guess.
+  const firstPortName = knownPorts.keys().next().value;
+  if (!manualPortSelect.value && !hasPickedPortByHand && firstPortName) manualPortSelect.value = firstPortName;
+}
+
+/** Offers the port of the last battery connected, from the session before this one. */
+async function selectLastUsedPort() {
+  const lastPortName = await invoke("get_last_port");
+  if (!lastPortName || hasPickedPortByHand) return;
+  if (rememberPort(lastPortName, "")) fillPortSelects();
+  manualPortSelect.value = lastPortName;
+  portSelect.value = lastPortName;
+  log(`Last battery was on ${lastPortName}; Advanced is set to it.`);
+}
+
+/** Points Advanced at the port a battery was just found on, unless the user chose one. */
+function suggestPort(portName) {
+  if (rememberPort(portName, "")) fillPortSelects();
+  if (hasPickedPortByHand) return;
+  manualPortSelect.value = portName;
+  portSelect.value = portName;
 }
 
 // --- Connection chip ---
@@ -98,6 +145,7 @@ function showConnection(battery) {
   if (isNewBattery || !battery) resetSettingsView();
   if (isNewBattery || !battery) resetCalibrationView();
   showLiveAvailability();
+  showUpdateBattery();
   refreshRescueStatus().catch(error => log("Error: " + error));
   const isConnected = battery !== null;
   connectButton.hidden = isConnected;
@@ -116,7 +164,7 @@ function showConnection(battery) {
   batteryIdentity.textContent = isInBootloader
     ? "Use Recovery on the Firmware update tab."
     : [battery.model, battery.serial_number && "SN " + battery.serial_number].filter(Boolean).join(" · ");
-  portSelect.value = battery.port_name;
+  suggestPort(battery.port_name);
   if (battery.rs485_addresses.length > 1) {
     rs485AddressSelect.innerHTML = "";
     for (const address of battery.rs485_addresses) rs485AddressSelect.add(new Option(`Pack ADR ${address}`, address));
@@ -130,6 +178,7 @@ function showConnection(battery) {
 const scanRows = new Map();
 
 function showScanUpdate(update) {
+  if (rememberPort(update.port_name, update.description)) fillPortSelects();
   let row = scanRows.get(update.port_name);
   if (!row) {
     row = document.createElement("li");
@@ -200,6 +249,8 @@ connectButton.onclick = async () => {
 
 disconnectButton.onclick = () => invoke("disconnect");
 
+manualPortSelect.onchange = () => { hasPickedPortByHand = true; };
+
 element("manual-connect").onclick = async () => {
   const portName = manualPortSelect.value;
   if (!portName) return log("Pick a port first.");
@@ -216,6 +267,35 @@ element("manual-connect").onclick = async () => {
 };
 
 rs485AddressSelect.onchange = () => invoke("select_address", { address: Number(rs485AddressSelect.value) });
+
+// --- Catch mode: keep opening the port until a dying pack answers, then write at once ---
+
+const catchStartButton = element("catch-start");
+const catchStopButton = element("catch-stop");
+const catchStatusLabel = element("catch-status");
+
+function showCatchStatus(status) {
+  catchStartButton.hidden = status.is_running;
+  catchStopButton.hidden = !status.is_running;
+  catchStatusLabel.textContent = status.is_running
+    ? `Catching: ${status.note} (${status.attempt_count} tries)`
+    : status.note === "off" ? "" : `Catch mode ${status.note}.`;
+}
+
+catchStartButton.onclick = async () => {
+  try {
+    await invoke("start_catching", {
+      portName: manualPortSelect.value || "",
+      baudRate: Number(element("manual-baud").value),
+      address: Number(element("manual-address").value),
+      utcOffsetMinutes: utcOffsetMinutes(),
+    });
+  } catch (error) {
+    log("Catch mode: " + error);
+  }
+};
+
+catchStopButton.onclick = () => invoke("stop_catching");
 
 // --- Poll speed ---
 
@@ -1239,7 +1319,7 @@ function showAccess(status) {
   accessLevel = status.level;
   const isUnlocked = accessLevel !== "Locked";
   if (wasUnlocked && !isUnlocked) log("Locked (30 minutes without use, or locked by hand).");
-  padlockButton.textContent = isUnlocked ? `🔓 ${accessLevel}` : "🔒 Locked";
+  element("padlock-label").textContent = isUnlocked ? accessLevel : "Locked";
   padlockButton.classList.toggle("unlocked", isUnlocked);
   padlockButton.title = isUnlocked
     ? `Click to lock. Locks by itself after ${Math.ceil(status.seconds_until_lock / 60)} min without use.`
@@ -1329,6 +1409,7 @@ listen("cell-limits", event => {
   refreshRescueStatus().catch(error => log("Error: " + error));
 });
 listen("csv-recording", event => showCsvRecording(event.payload));
+listen("catch-status", event => showCatchStatus(event.payload));
 element("refresh").onclick = refreshPorts;
 
 const firmwareCheckList = element("firmware-checks");
@@ -1357,6 +1438,38 @@ async function showFirmwareChecks() {
 
 fileInput.onchange = () => showFirmwareChecks().catch(error => log("Error: " + error));
 
+// --- Firmware: normal update ---
+
+const updateFirmwareButton = element("update-firmware");
+
+function showUpdateBattery() {
+  element("update-battery").textContent = connectedBattery
+    ? `${describeBattery(connectedBattery)}${connectedBattery.state === "InBootloader" ? " (in the bootloader: the upload starts straight away)" : ""}`
+    : "Connect to the battery first.";
+}
+
+updateFirmwareButton.onclick = async () => {
+  const file = fileInput.files[0];
+  if (!connectedBattery) return log("Connect to the battery first.");
+  if (!file) return log("Pick an app file first.");
+  setButtonBusy(updateFirmwareButton, true);
+  try {
+    const { check, bytes } = await showFirmwareChecks();
+    if (!check.is_usable) throw "file refused, nothing sent (see the red lines).";
+    const question = `Update ${describeBattery(connectedBattery)} to version ${check.version ?? "?"} (${file.name})?\n\n`
+      + "Keep the battery powered and the cable in until it says DONE.";
+    if (!confirm(question)) return;
+    const isDone = await invoke("update_firmware", { fileName: file.name, bytes });
+    if (isDone) log("Reconnect to check the new version.");
+  } catch (error) {
+    log("Error: " + error);
+  } finally {
+    setButtonBusy(updateFirmwareButton, false);
+  }
+};
+
+// --- Firmware: recovery ---
+
 repairButton.onclick = async () => {
   const file = fileInput.files[0];
   if (!portSelect.value || !file) return log("Pick a COM port and an app file first.");
@@ -1372,11 +1485,109 @@ repairButton.onclick = async () => {
   setButtonBusy(repairButton, false);
 };
 
+// --- Recovery: bootloader console ---
+
+const consoleStatus = element("console-status");
+// Console replies, sweep lines and recovery output all go to the same log under the console.
+const consoleWrite = log;
+
+function readHexByte(inputId) {
+  const value = parseInt(element(inputId).value.trim(), 16);
+  if (!(value >= 0 && value <= 255)) throw `${element(inputId).value || "(empty)"} is not a hex byte (00–FF)`;
+  return value;
+}
+
+function consoleTimeout() {
+  return Math.max(50, Number(element("console-timeout").value) || 1000);
+}
+
+/** Runs one console call with its button busy; the reply line goes to the console log. */
+async function runConsoleCall(button, call) {
+  setButtonBusy(button, true);
+  try {
+    const line = await call();
+    if (line) consoleWrite(line);
+  } catch (error) {
+    consoleWrite("Error: " + error);
+  } finally {
+    setButtonBusy(button, false);
+  }
+}
+
+function sendConsoleCommand(button, command, dataHex) {
+  return runConsoleCall(button, () => invoke("console_send_command", { command, dataHex, timeoutMs: consoleTimeout() }));
+}
+
+/** The 0x62 length or a 0x63 block from the chosen file (OTA unwrapped). */
+async function readConsoleFileData(offset) {
+  const file = fileInput.files[0];
+  if (!file) throw "pick an app file first";
+  const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+  return invoke("console_file_data", { fileName: file.name, bytes, offset });
+}
+
+element("console-open").onclick = event => runConsoleCall(event.target, async () => {
+  if (!portSelect.value) throw "pick a COM port first";
+  const text = await invoke("console_open", { portName: portSelect.value, baudRate: Number(element("console-baud").value) });
+  consoleStatus.textContent = `Open: ${portSelect.value} at ${element("console-baud").value} baud.`;
+  return text;
+});
+
+element("console-close").onclick = async () => {
+  await invoke("console_close");
+  consoleStatus.textContent = "Closed.";
+  consoleWrite("Console closed.");
+};
+
+element("console-send").onclick = event => runConsoleCall(event.target, () => invoke("console_send_command", {
+  command: readHexByte("console-command"),
+  dataHex: element("console-data").value,
+  timeoutMs: consoleTimeout(),
+}));
+
+for (const presetButton of document.querySelectorAll(".console-preset")) {
+  presetButton.onclick = () => sendConsoleCommand(presetButton, parseInt(presetButton.dataset.command, 16), "");
+}
+
+element("console-preset-length").onclick = event => runConsoleCall(event.target, async () => {
+  const { length_hex } = await readConsoleFileData(0);
+  return invoke("console_send_command", { command: 0x62, dataHex: length_hex, timeoutMs: Math.max(consoleTimeout(), 5000) });
+});
+
+element("console-preset-block").onclick = event => runConsoleCall(event.target, async () => {
+  const { block_hex } = await readConsoleFileData(Number(element("console-block-offset").value) || 0);
+  return invoke("console_send_command", { command: 0x63, dataHex: block_hex, timeoutMs: Math.max(consoleTimeout(), 15000) });
+});
+
+element("console-flush").onclick = event => runConsoleCall(event.target, () =>
+  invoke("console_send_raw", { bytesHex: "FF".repeat(140), timeoutMs: consoleTimeout() }));
+
+element("console-send-raw").onclick = event => runConsoleCall(event.target, () =>
+  invoke("console_send_raw", { bytesHex: element("console-raw").value, timeoutMs: consoleTimeout() }));
+
+element("sweep-start").onclick = event => runConsoleCall(event.target, async () => {
+  const plan = {
+    first_command: readHexByte("sweep-first"),
+    last_command: readHexByte("sweep-last"),
+    data: Array.from(element("console-data").value.replace(/[\s,]/g, "").match(/../g) ?? [], pair => parseInt(pair, 16)),
+    is_known_skipped: element("sweep-skip-known").checked,
+    is_handshake_between: element("sweep-handshake").checked,
+    timeout_ms: consoleTimeout(),
+  };
+  if (plan.data.some(Number.isNaN)) throw "the data is not hex";
+  consoleWrite(`Sweep ${plan.first_command.toString(16).toUpperCase()}–${plan.last_command.toString(16).toUpperCase()} started.`);
+  await invoke("console_sweep", { plan });
+});
+
+element("sweep-stop").onclick = () => invoke("console_stop");
+element("console-clear").onclick = () => { element("recovery-log").textContent = ""; };
+
 // --- Low-voltage rescue ---
 
 const rescueStartButton = element("rescue-start");
 const rescueBanner = element("rescue-banner");
 const rescueRestoreButton = element("rescue-restore");
+const oneClickUnlockButton = element("one-click-unlock");
 /** The rescue backup of the connected pack that still needs a restore, or null. */
 let rescueStatus = null;
 
@@ -1449,6 +1660,28 @@ rescueStartButton.onclick = async () => {
   }
 };
 
+/** One click, no password and no confirm box: lowers the under-voltage limits just below the
+ *  present voltage and switches both MOSFETs on. Everything it does goes to the log. */
+oneClickUnlockButton.onclick = async () => {
+  if (connectedBattery?.state !== "AppRunning") return log("Connect to a running pack first.");
+  setButtonBusy(oneClickUnlockButton, true);
+  try {
+    const report = await invoke("lower_limits_and_switch_mosfets_on", { utcOffsetMinutes: utcOffsetMinutes() });
+    const limits = report.limits
+      ? (report.limits.is_complete
+        ? `Limits lowered and read back (old limits: ${report.limits.backup_path}).`
+        : `Limits stopped: ${describeWriteFailure(report.limits)}. ${report.limits.backup_path ? "Old limits: " + report.limits.backup_path : "Nothing was changed."}`)
+      : report.limits_note;
+    const output = report.switch_on_problem ? `Output NOT switched on: ${report.switch_on_problem}` : "Both MOSFETs switched on.";
+    log(`One-click unlock on ${report.pack}: ${limits} ${output}`);
+  } catch (error) {
+    log("One-click unlock: " + error);
+  } finally {
+    setButtonBusy(oneClickUnlockButton, false);
+    await refreshRescueStatus().catch(error => log("Error: " + error));
+  }
+};
+
 rescueRestoreButton.onclick = async () => {
   if (!rescueStatus) return;
   const source = rescueStatus.has_backup
@@ -1469,5 +1702,9 @@ rescueRestoreButton.onclick = async () => {
   }
 };
 
-refreshPorts();
+const refreshPortsQuietly = () => refreshPorts().catch(error => log("Ports: " + error));
+element("advanced").addEventListener("toggle", refreshPortsQuietly);
+window.addEventListener("focus", refreshPortsQuietly);
+
+refreshPorts().then(selectLastUsedPort).catch(error => log("Ports: " + error));
 invoke("get_access_status").then(showAccess);

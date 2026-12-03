@@ -2,14 +2,25 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>PACE BMS Repair</title>
+<title>Solis Storage Tools</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <svg class="icon-sprite" aria-hidden="true" focusable="false"><defs>
+    <symbol id="icon-plug" viewBox="0 0 16 16"><path d="M5.5 1v3M10.5 1v3M2.5 4h11v5h-11zM6 9v3h4V9M8 12v3"/></symbol>
+    <symbol id="icon-unplug" viewBox="0 0 16 16"><path d="M2.5 4h11v5h-11zM6 9v3h4V9M8 12v3M2 2l12 12"/></symbol>
+    <symbol id="icon-lock" viewBox="0 0 16 16"><path d="M3 7h10v8H3zM5 7V4.5A3 3 0 0 1 11 4.5V7M8 10v2"/></symbol>
+    <symbol id="icon-unlock" viewBox="0 0 16 16"><path d="M3 7h10v8H3zM5 7V4.5A3 3 0 0 1 11 4.5M8 10v2"/></symbol>
+    <symbol id="icon-refresh" viewBox="0 0 16 16"><path d="M14 8a6 6 0 1 1-2-4.5M14 1v4h-4"/></symbol>
+    <symbol id="icon-chevron-down" viewBox="0 0 16 16"><path d="M3 6l5 5 5-5"/></symbol>
+  </defs></svg>
+
+  <header class="app-header">
   <div class="top-bar">
+    <div class="brand"><strong>Solis Storage Tools</strong><span>PACE 16S · RS232</span></div>
     <div class="row">
-      <button id="connect" class="primary">Connect</button>
-      <button id="disconnect" hidden>Disconnect</button>
+      <button id="connect" class="primary"><svg class="icon"><use href="#icon-plug"></use></svg>Connect</button>
+      <button id="disconnect" hidden><svg class="icon"><use href="#icon-unplug"></use></svg>Disconnect</button>
       <span id="connection-chip" class="chip">Not connected</span>
       <span id="battery-identity" class="identity"></span>
       <select id="rs485-address" hidden title="RS485 pack"></select>
@@ -24,10 +35,10 @@
         <option value="custom">Custom…</option>
       </select>
       <input id="poll-interval-custom" type="number" min="0.3" step="0.1" value="1" title="Seconds" hidden>
-      <button id="padlock" class="padlock" title="Unlock to write settings, calibrate or update firmware">🔒 Locked</button>
+      <button id="padlock" class="padlock" title="Unlock to write settings, calibrate or update firmware"><svg class="icon icon-locked"><use href="#icon-lock"></use></svg><svg class="icon icon-unlocked"><use href="#icon-unlock"></use></svg><span id="padlock-label">Locked</span></button>
     </div>
     <ul id="scan-list"></ul>
-    <details>
+    <details id="advanced">
       <summary>Advanced</summary>
       <div class="row">
         <select id="manual-port"></select>
@@ -36,7 +47,15 @@
         </select>
         <span>ADR</span><input id="manual-address" type="number" min="0" max="254" value="1">
         <button id="manual-connect">Connect</button>
-        <button id="refresh">Refresh</button>
+        <button id="refresh"><svg class="icon"><use href="#icon-refresh"></use></svg>Refresh</button>
+      </div>
+      <div class="row">
+        <button id="catch-start" class="one-click" title="For a pack that switches itself off seconds after it is powered up">Catch a dying pack</button>
+        <button id="catch-stop" hidden>Stop catching</button>
+        <span id="catch-status" class="identity"></span>
+      </div>
+      <div class="row">
+        <span class="identity">Critical packs only. The port above is opened again and again, and the moment a battery answers the under-voltage limits are lowered and both MOSFETs are switched on - no password, no confirm box. It keeps trying until the pack stays awake, or until you press Stop.</span>
       </div>
     </details>
   </div>
@@ -54,6 +73,7 @@
     <button class="tab" data-tab="firmware">Firmware update</button>
     <button class="tab" data-tab="log">Log</button>
   </nav>
+  </header>
 
   <section id="tab-live" class="tab-page">
     <div id="live-empty" class="empty">Connect to a battery to see live data.</div>
@@ -61,9 +81,10 @@
       <div class="row">
         <span id="live-freshness" class="identity"></span>
         <span class="spacer"></span>
-        <input id="csv-name" type="text" title="CSV file name (saved in Documents\PACE BMS Repair)">
+        <input id="csv-name" type="text" title="CSV file name (saved in Documents\Solis Storage Tools)">
         <button id="csv-record">Record CSV</button>
         <button id="rescue-start" data-access="technician" title="Lower the under-voltage limits so a flat pack stays awake to charge">Low battery rescue</button>
+        <button id="one-click-unlock" class="one-click" title="Writes straight away, with no password and no confirm box: lowers the under-voltage protect and recover limits to just below the voltage the pack reads now, then switches both MOSFETs on">Unlock battery (1 click)</button>
       </div>
 
       <div class="tiles">
@@ -233,12 +254,65 @@
   </section>
 
   <section id="tab-firmware" class="tab-page" hidden>
-    <div class="row"><label for="port">Port</label><select id="port"></select></div>
     <div class="row"><label for="file">App file (.bin)</label><input id="file" type="file" accept=".bin"></div>
     <ul id="firmware-checks" class="firmware-checks"></ul>
-    <button id="repair" class="primary" data-access="admin" title="Send the app file through the PACE bootloader (for a pack stuck in the bootloader)">Recovery</button>
+    <div class="panel">
+      <div class="panel-title">Update <span id="update-battery" class="identity">Connect to the battery first.</span></div>
+      <span class="identity">Normal update of the connected pack: the app restarts into the bootloader, then the file is sent (an OTA file is unwrapped first).</span>
+      <button id="update-firmware" class="primary" data-access="admin">Update firmware</button>
+    </div>
     <progress id="progress" max="100" value="0"></progress>
-    <pre id="recovery-log" class="log"></pre>
+    <details id="recovery-section" class="panel">
+      <summary class="panel-title">Recovery (pack stuck in the bootloader)</summary>
+      <div class="row"><label for="port">Port</label><select id="port"></select></div>
+      <div class="row">
+        <button id="repair" data-access="admin" title="Find the bootloader, upload the file, and run the unstick routine between tries">Automatic recovery</button>
+        <span class="identity">Handshake at 57600/19200/9600, upload, and "unstick" between 3 tries.</span>
+      </div>
+      <div class="panel-title">Bootloader console</div>
+      <span class="identity">Send commands by hand and read the replies. Frames are AA 55 CMD LEN DATA XOR (XOR added for you). Unknown commands may do anything: use on a stuck pack only.</span>
+      <div class="row">
+        <label for="console-baud">Baud</label>
+        <select id="console-baud"><option>57600</option><option>19200</option><option>9600</option></select>
+        <button id="console-open" data-access="admin">Open port</button>
+        <button id="console-close">Close port</button>
+        <span id="console-status" class="identity">Closed.</span>
+      </div>
+      <div class="row">
+        <label for="console-command">Command (hex)</label>
+        <input id="console-command" class="hex-short" value="61" maxlength="2">
+        <label for="console-data" class="inline">Data (hex)</label>
+        <input id="console-data" class="hex-long" placeholder="empty, or e.g. 00 04 F3 FC">
+        <label for="console-timeout" class="inline">Wait (ms)</label>
+        <input id="console-timeout" type="number" value="1000" min="50" step="50">
+        <button id="console-send" class="primary" data-access="admin">Send</button>
+      </div>
+      <div class="row">
+        <label>Presets</label>
+        <button class="console-preset" data-command="61" data-access="admin">61 Handshake</button>
+        <button id="console-preset-length" data-access="admin">62 Length (file)</button>
+        <button id="console-preset-block" data-access="admin">63 Block at</button>
+        <input id="console-block-offset" type="number" value="0" min="0" step="128" title="Offset in bytes (multiple of 128)">
+        <button class="console-preset" data-command="64" data-access="admin">64 Finish</button>
+        <button id="console-flush" data-access="admin" title="140 × 0xFF, as PACE sends after the jump">140 × FF</button>
+      </div>
+      <div class="row">
+        <label for="console-raw">Raw bytes (hex)</label>
+        <input id="console-raw" class="hex-long" placeholder="sent exactly as typed, no frame added">
+        <button id="console-send-raw" data-access="admin">Send raw</button>
+      </div>
+      <div class="row">
+        <label>Sweep</label>
+        <label for="sweep-first" class="inline">from</label><input id="sweep-first" class="hex-short" value="00" maxlength="2">
+        <label for="sweep-last" class="inline">to</label><input id="sweep-last" class="hex-short" value="FF" maxlength="2">
+        <label class="inline"><input id="sweep-skip-known" type="checkbox" checked> skip 61–64, 66–68</label>
+        <label class="inline"><input id="sweep-handshake" type="checkbox" checked> 61 after each</label>
+        <button id="sweep-start" data-access="admin" title="Sends every command in the range once, with the data above">Start sweep</button>
+        <button id="sweep-stop">Stop</button>
+      </div>
+    </details>
+    <div class="row"><span class="spacer"></span><button id="console-clear">Clear log</button></div>
+    <pre id="recovery-log" class="log console-log"></pre>
   </section>
 
   <section id="tab-log" class="tab-page" hidden>
@@ -295,7 +369,7 @@
     </form>
   </dialog>
 <div id="scroll-hint" class="scroll-hint" hidden>
-    <button id="scroll-hint-button" type="button">▼ More below</button>
+    <button id="scroll-hint-button" type="button"><svg class="icon"><use href="#icon-chevron-down"></use></svg>More below</button>
   </div>
 <script src="app.js"></script>
 </body>

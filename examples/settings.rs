@@ -7,9 +7,9 @@
 
 use std::time::Instant;
 
-use pace_bms_repair::pace_settings::{self, SETTING_GROUPS};
-use pace_bms_repair::serial_link::SerialLink;
-use pace_bms_repair::settings_xml;
+use solis_storage_tools::pace_settings::{self, SETTING_GROUPS};
+use solis_storage_tools::serial_link::SerialLink;
+use solis_storage_tools::settings_xml;
 
 fn main() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();

@@ -391,6 +391,27 @@ mod tests {
         assert_sleep_below_protect(&apply_checking_every_step(&infos, &plan.changes));
     }
 
+    /// Protect and recover limit each other, so they are never written one without the other:
+    /// both sit in the same group and one write moves them together. Going down (rescue) and
+    /// back up (restore), our rules are checked after every single write.
+    #[test]
+    fn protect_and_recover_move_in_the_same_write() {
+        let infos = fixture_infos();
+        let plan = plan_rescue(2600, 41_600, &infos).unwrap();
+        let level_groups = ["cell_under_voltage", "pack_under_voltage", "second_cell_under_voltage", "second_pack_under_voltage"];
+        for group_key in level_groups {
+            let change = plan.changes.iter().find(|change| change.group_key == group_key).expect(group_key);
+            let changed_keys: Vec<String> = change.field_changes.iter().map(|field| field.key.clone()).collect();
+            assert!(changed_keys.contains(&format!("{group_key}.protect")), "{group_key} protect");
+            assert!(changed_keys.contains(&format!("{group_key}.recover")), "{group_key} recover");
+        }
+        let rescued = apply_checking_every_step(&infos, &plan.changes);
+        let restore = plan_restore(&infos, &rescued).unwrap();
+        let written_order: Vec<&str> = restore.iter().map(|change| change.group_key.as_str()).collect();
+        assert_eq!(written_order, restore_order());
+        assert_eq!(apply_checking_every_step(&rescued, &restore), infos);
+    }
+
     #[test]
     fn no_room_left_is_refused() {
         let problem = plan_rescue(2100, 34_000, &fixture_infos()).unwrap_err();

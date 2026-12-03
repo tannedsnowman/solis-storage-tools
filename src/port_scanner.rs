@@ -25,6 +25,9 @@ const PACE_REPLY_TIMEOUT: Duration = Duration::from_millis(600);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
 const BOOTLOADER_REPLY_TIMEOUT: Duration = Duration::from_millis(400);
 const RS485_ADDRESS_TIMEOUT: Duration = Duration::from_millis(300);
+/// Catch mode waits only this long for 0x42: a pack that has just powered up answers at once,
+/// and every millisecond spent waiting on a dead port is one less for the writes.
+const CATCH_REPLY_TIMEOUT: Duration = Duration::from_millis(300);
 const READ_ATTEMPTS: usize = 3;
 /// The whole scan stops waiting after this; ports still busy are named as "no answer".
 pub const SCAN_LIMIT: Duration = Duration::from_secs(5);
@@ -153,9 +156,8 @@ pub fn scan_rs485_addresses(link: &mut SerialLink, addresses: std::ops::RangeInc
         .collect()
 }
 
-/// Reads the handshake, model and SN of a battery that already answered 0x42 at `address`.
-pub fn describe_running_battery(link: &mut SerialLink, candidate: &PortCandidate, address: u8, analog: &AnalogData) -> FoundBattery {
-    let handshake = read_handshake(link, address);
+/// The model and pack SN of a battery that is already answering: two reads, no handshake.
+pub fn read_model_and_pack_serial_number(link: &mut SerialLink, address: u8) -> (String, String) {
     let model = read_info(link, address, pace_commands::CID2_SOFTWARE_VERSION)
         .map(|info| pace_commands::parse_ascii_text(&info))
         .unwrap_or_default();
@@ -165,6 +167,13 @@ pub fn describe_running_battery(link: &mut SerialLink, candidate: &PortCandidate
             if serial_numbers.pack_serial_number.is_empty() { serial_numbers.bms_serial_number } else { serial_numbers.pack_serial_number }
         })
         .unwrap_or_default();
+    (model, serial_number)
+}
+
+/// Reads the handshake, model and SN of a battery that already answered 0x42 at `address`.
+pub fn describe_running_battery(link: &mut SerialLink, candidate: &PortCandidate, address: u8, analog: &AnalogData) -> FoundBattery {
+    let handshake = read_handshake(link, address);
+    let (model, serial_number) = read_model_and_pack_serial_number(link, address);
     let link_type = handshake.as_ref().map(link_type_text);
     let rs485_addresses = if handshake.as_ref().is_some_and(|entry| entry.link_type == 1) {
         scan_rs485_addresses(link, RS485_ADDRESSES)
@@ -239,6 +248,36 @@ pub fn probe_port(candidate: &PortCandidate) -> Result<Connection, String> {
         }
     }
     Err(last_problem)
+}
+
+/// Catch mode: one quick, read-only try at a port that a dying pack may have just powered up.
+/// No handshake and no RS485 address scan, because the pack answers for only a few seconds.
+/// The port is open in the returned connection and is closed again when `Err` is returned.
+pub fn catch_waking_battery(candidate: &PortCandidate, baud_rates: &[u32], address: u8) -> Result<Connection, String> {
+    let first_baud_rate = baud_rates.first().copied().unwrap_or(PACE_BAUD_RATES[0]);
+    let mut link = SerialLink::open(&candidate.port_name, first_baud_rate)?;
+    for baud_rate in baud_rates {
+        link.set_baud_rate(*baud_rate)?;
+        let (_raw, frame) = link.request_pace(address, pace_commands::CID2_ANALOG, &[PACK_NUMBER], CATCH_REPLY_TIMEOUT);
+        let Ok(analog) = check_analog_reply(frame.as_deref()) else { continue };
+        let (model, serial_number) = read_model_and_pack_serial_number(&mut link, address);
+        let battery = FoundBattery {
+            port_name: candidate.port_name.clone(),
+            port_description: candidate.description.clone(),
+            baud_rate: *baud_rate,
+            address,
+            state: BatteryState::AppRunning,
+            link_type: None,
+            protocol: None,
+            model,
+            serial_number,
+            cell_count: analog.cell_voltages_mv.len(),
+            pack_voltage_mv: analog.pack_voltage_mv,
+            rs485_addresses: Vec::new(),
+        };
+        return Ok(Connection { battery, link });
+    }
+    Err("no reply".into())
 }
 
 /// Opens `port_name` at the given baud and address and checks for a battery (manual mode).

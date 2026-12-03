@@ -99,3 +99,40 @@ Frame format: 29-bit IDs, DLC 8, little-endian. Status is in data byte 0 of each
 ## PC side
 
 No USB-CAN adapter or PC-side CAN code exists in these projects yet; the serial tools are the only PC tools so far.
+
+## D. Does the PACE pack accept any wake / settings / protection command over CAN?
+
+Traced 2026-12-01 from `Downloads/P21887V400-52347-1.70.bin` (app base 0x08005000), disassembled with capstone.
+
+**Answer: no.** The app's CAN receive dispatcher (two near-identical copies at 0x080419d0 / 0x08044e.., one per channel) tests the received ID (`[frame+4]`, with `[frame+8]` = IDE type == 4) against **only the firmware-update IDs**:
+
+`0x4610, 0x4630, 0x4650, 0x4670, 0x4690, 0x46B0, 0x46D0`
+
+Nothing else is matched. There is **no CAN ID for**:
+- changing settings / reconnect / shutdown / under-voltage limits,
+- disabling or clearing protection,
+- an explicit "wake" command.
+
+So a wake or protection change over CAN is **not possible through the stock PACE firmware**. Those writes exist only over RS232/RS485 (the `~` text protocol — this is what `PaceBmsRepair` already drives, and the low-voltage rescue uses it).
+
+### What this means for a "wake a dead battery" feature
+
+A pack that is truly asleep or sitting in under-voltage protection has its MOSFET open and is **not transmitting or listening on CAN** — there is nothing on the bus to command. Waking it is electrical, not a message:
+
+- **Hybrid HMI already does this.** `stStyEApp.u16Wakeup` forces `request->chargeCurrentMax_0A1` up to `BAT_IWAKEUP` (625 = 62.5 A) in `energy/BatteryState.c:755`, applying a small charge so the BMS sees voltage/current and closes its MOSFET. Trigger path: `u8PressDownWakeup` + long CAN fail + no DC volts (`AppInit.c:249`, `DspData.c:1425`).
+- The new firmware's "Manual/Auto BAT Wakeup" (regs 43348/43349/43376, wakeup voltage + duration) is the configurable version of the same electrical nudge, already stubbed in `settings/SettingValues.c:49` and `menu/ProfessionalScreens.c:567`.
+
+**Conclusion:** implement wake-up as the charge-current nudge (extend the existing Hybrid feature), not as a CAN command. To change PACE reconnect/shutdown/protection values, use RS232/RS485 via PaceBmsRepair, not CAN.
+
+### D.1 Full RX trace (2026-12-01, raises confidence to high)
+
+Earlier I only found the update dispatcher. Full path now traced:
+
+- CAN1_RX0 ISR = vector irq20 = `0x0804ac14` → calls `0x0800a458`.
+- `0x0800a458` reads the frame (CAN_Receive) then calls the **selected inverter protocol's** RX handler via a function pointer at `protocolTable[sel] + 0x30`.
+- Protocol table at **0x08051fa4**, 19 entries × 0x38 bytes (PYLON=0 … SOLIS_V1.5=16, SolisStorage=17, PACE_MODBUS=18).
+- **Only entries 17 and 18 have a non-null `+0x30` handler** (0x08044daa, 0x080419d0). Entries 0–16, including SOLIS V1.5, are null → those protocols act on **no** received CAN frame (TX-only broadcast).
+- **SolisStorage handler 0x08044daa** matches exactly: `0x305` (keepalive timeout reset), `0x307` (handshake: data bytes must spell "GINLONG"), and update IDs `0x4610/0x4630/0x4650/0x4670/0x4690/0x46B0/0x46D0`. Nothing else.
+- **PACE_MODBUS handler 0x080419d0**: update IDs only.
+
+**Conclusion (high confidence): there is no CAN frame that writes any setting, protection limit, reconnect/shutdown value, or an unlock/wake.** Those are RS232/RS485 `~`-protocol only. A hard-locked pack must be recovered on serial.

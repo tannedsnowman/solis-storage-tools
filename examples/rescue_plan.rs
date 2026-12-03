@@ -6,9 +6,9 @@
 //! With an assumed lowest cell (e.g. 2600), the pack voltage is taken as 16 × that, to see the plan a
 //! flat pack would get. This sends only reads (0x42, 0x44 and the read CID2s of the rescue groups). It never writes.
 
-use pace_bms_repair::live_data;
-use pace_bms_repair::low_voltage_rescue::{self, CELL_COUNT};
-use pace_bms_repair::serial_link::SerialLink;
+use solis_storage_tools::live_data;
+use solis_storage_tools::low_voltage_rescue::{self, CELL_COUNT};
+use solis_storage_tools::serial_link::SerialLink;
 
 fn main() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();

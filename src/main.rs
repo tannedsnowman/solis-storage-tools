@@ -1,4 +1,4 @@
-//! PACE BMS repair: Tauri commands and events only. The protocol code is in the library.
+//! Solis Storage Tools: Tauri commands and events only. The protocol code is in the library.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::BTreeMap;
@@ -7,23 +7,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pace_bms_repair::access_control::{AccessLevel, AccessSession, AccessStatus, PasswordStore};
-use pace_bms_repair::bootloader::{JobReporter, Repairer};
-use pace_bms_repair::firmware_file::{self, FirmwareCheck};
-use pace_bms_repair::live_data::{self, LiveData};
-use pace_bms_repair::low_voltage_rescue::{self, RescueBackup, RescuePlan};
-use pace_bms_repair::pace_calibration::{
+use solis_storage_tools::access_control::{AccessLevel, AccessSession, AccessStatus, PasswordStore};
+use solis_storage_tools::bootloader::{self, BootloaderConsole, JobReporter, Repairer, SweepPlan};
+use solis_storage_tools::firmware_file::{self, FirmwareCheck};
+use solis_storage_tools::live_data::{self, LiveData};
+use solis_storage_tools::low_voltage_rescue::{self, RescueBackup, RescuePlan};
+use solis_storage_tools::pace_calibration::{
     self, CalibrationTarget, CapacityInfo, ClockTime, ControlAction, HistoryRecord, SerialNumberKind,
 };
-use pace_bms_repair::pace_commands::{self, AnalogData};
-use pace_bms_repair::pace_settings::{self, GroupDescription, GroupWriteResult, SettingValues, WritePlan};
-use pace_bms_repair::settings_xml::{self, ImportedSettings};
-use pace_bms_repair::port_scanner::{self, BatteryState, Connection, FoundBattery, PortCandidate};
+use solis_storage_tools::pace_commands::{self, AnalogData};
+use solis_storage_tools::pace_settings::{self, GroupDescription, GroupWriteResult, SettingValues, WritePlan};
+use solis_storage_tools::settings_xml::{self, ImportedSettings};
+use solis_storage_tools::port_scanner::{self, BatteryState, Connection, FoundBattery, PortCandidate};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const LAST_PORT_FILE: &str = "last_port.txt";
 const PASSWORDS_FILE: &str = "passwords.txt";
-const RECORDINGS_FOLDER: &str = "PACE BMS Repair";
+const RECORDINGS_FOLDER: &str = "Solis Storage Tools";
 const BACKUPS_FOLDER: &str = "backups";
 /// The pack needs a moment after A4 before it answers again.
 const RESTORE_DEFAULTS_SETTLE_TIME: Duration = Duration::from_secs(1);
@@ -82,6 +82,13 @@ struct AppState {
     is_history_read_cancelled: AtomicBool,
     /// The rescue the user is looking at in the confirm box; the write uses exactly this plan.
     pending_rescue: Mutex<Option<PendingRescue>>,
+    /// Catch mode: `true` while the catch thread opens the port again and again.
+    is_catching: AtomicBool,
+    /// Each catch thread runs while this still equals the value it started with.
+    catch_generation: AtomicU64,
+    /// Recovery: the port the bootloader console has open.
+    bootloader_console: Mutex<Option<BootloaderConsole>>,
+    is_console_sweep_cancelled: AtomicBool,
 }
 
 impl Default for AppState {
@@ -99,6 +106,10 @@ impl Default for AppState {
             history_records: Mutex::default(),
             is_history_read_cancelled: AtomicBool::new(false),
             pending_rescue: Mutex::default(),
+            is_catching: AtomicBool::new(false),
+            catch_generation: AtomicU64::new(0),
+            bootloader_console: Mutex::default(),
+            is_console_sweep_cancelled: AtomicBool::new(false),
         }
     }
 }
@@ -253,6 +264,7 @@ fn record_csv_row(app: &AppHandle, state: &AppState, live: &LiveData) {
 
 fn close_connections(app: &AppHandle, state: &AppState) {
     stop_polling(state);
+    state.is_catching.store(false, Ordering::SeqCst);
     *state.settings_snapshot.lock().unwrap() = None;
     *state.pending_rescue.lock().unwrap() = None;
     state.unchosen_connections.lock().unwrap().clear();
@@ -264,6 +276,12 @@ fn close_connections(app: &AppHandle, state: &AppState) {
 #[tauri::command]
 fn list_ports() -> Vec<PortCandidate> {
     port_scanner::list_candidate_ports()
+}
+
+/// The port of the last battery this app connected to, so the UI can offer it first.
+#[tauri::command]
+fn get_last_port(app: AppHandle) -> Option<String> {
+    read_last_port(&app).filter(|port_name| !port_name.is_empty())
 }
 
 /// Probes every port (read-only) and connects to the battery found; emits `scan-update` per port.
@@ -337,7 +355,7 @@ fn set_poll_interval(state: State<AppState>, interval_ms: u64) -> u64 {
     interval_ms
 }
 
-/// Starts writing every poll to `Documents\PACE BMS Repair\<file_name>.csv`; returns the full path.
+/// Starts writing every poll to `Documents\Solis Storage Tools\<file_name>.csv`; returns the full path.
 #[tauri::command]
 fn start_csv_recording(app: AppHandle, state: State<AppState>, file_name: String, utc_offset_minutes: i32) -> Result<String, String> {
     let file_name: String = file_name.chars().filter(|character| !r#"\/:*?"<>|"#.contains(*character)).collect();
@@ -433,7 +451,7 @@ struct SettingsWriteReport {
     values: SettingValues,
 }
 
-/// `Documents\PACE BMS Repair\<sub_folder>`, created if needed.
+/// `Documents\Solis Storage Tools\<sub_folder>`, created if needed.
 fn documents_folder(app: &AppHandle, sub_folder: &str) -> Result<std::path::PathBuf, String> {
     let folder = app.path().document_dir().map_err(|error| error.to_string())?.join(RECORDINGS_FOLDER).join(sub_folder);
     std::fs::create_dir_all(&folder).map_err(|error| format!("cannot create {}: {error}", folder.display()))?;
@@ -587,7 +605,7 @@ async fn restore_default_settings(app: AppHandle, utc_offset_minutes: i32) -> Re
     .map_err(|error| error.to_string())?
 }
 
-/// Saves `values` as a PBmsTools XML in `Documents\PACE BMS Repair`; returns the path.
+/// Saves `values` as a PBmsTools XML in `Documents\Solis Storage Tools`; returns the path.
 #[tauri::command]
 fn export_settings_xml(app: AppHandle, state: State<AppState>, values: SettingValues, utc_offset_minutes: i32) -> Result<String, String> {
     let template = state.settings_xml_template.lock().unwrap().clone();
@@ -711,6 +729,84 @@ async fn plan_low_voltage_rescue(app: AppHandle) -> Result<RescuePreview, String
     .map_err(|error| error.to_string())?
 }
 
+/// What a rescue may take its time over. The one-click button has all the time it needs; catch
+/// mode has only the few seconds a dying pack stays awake, so it skips the slow full settings
+/// copy and may try again on a pack that already has rescue limits on it.
+#[derive(Clone, Copy)]
+struct RescueOptions {
+    /// Save a PBmsTools XML of every setting first (about twenty group reads).
+    is_full_settings_copy_wanted: bool,
+    /// Lower the limits again even when a rescue backup of this pack is already active.
+    is_repeat_allowed: bool,
+}
+
+/// Saves a copy of every setting as a PBmsTools XML (unless the options say not to) and the old
+/// under-voltage limits as a rescue backup JSON, then WRITES `plan` group by group in order, each
+/// read back. Shared by the Low battery rescue confirm box, the one-click button and catch mode.
+fn save_backups_and_write_limits(
+    app: &AppHandle,
+    state: &AppState,
+    connection: &mut Connection,
+    old_infos: &BTreeMap<String, Vec<u8>>,
+    plan: &RescuePlan,
+    utc_offset_minutes: i32,
+    options: RescueOptions,
+) -> Result<LimitsWriteReport, String> {
+    let battery = connection.battery.clone();
+    if options.is_full_settings_copy_wanted {
+        let settings = pace_settings::read_all_groups(&mut connection.link, battery.address);
+        if let Some(problem) = settings.problems.first() {
+            return Err(format!("could not copy the settings ({problem}): nothing written"));
+        }
+        let settings_copy = SettingsSnapshot {
+            port_name: battery.port_name.clone(),
+            address: battery.address,
+            serial_number: battery.serial_number.clone(),
+            infos: settings.infos,
+        };
+        let settings_path = save_settings_backup(app, &settings_copy, "before_rescue", utc_offset_minutes)?;
+        let _ = app.emit("log", format!("Settings copied to {settings_path}"));
+    }
+    // One backup per rescue: a repeat on the same pack keeps the first file, because that is the
+    // one holding the limits the pack had before any rescue.
+    let kept_backup_path = find_active_rescue_backup(app, &battery.serial_number).map(|(path, _)| path);
+    let is_new_backup = kept_backup_path.is_none();
+    let path = match kept_backup_path {
+        Some(path) => path,
+        None => {
+            let unix_seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64);
+            let backup = RescueBackup::new(
+                plan,
+                old_infos,
+                &battery.serial_number,
+                &battery.model,
+                &battery.port_name,
+                &live_data::format_timestamp(unix_seconds, utc_offset_minutes),
+            )?;
+            let file_name = settings_file_name(&battery.serial_number, "rescue", utc_offset_minutes).replace(".xml", ".json");
+            let path = documents_folder(app, BACKUPS_FOLDER)?.join(file_name);
+            std::fs::write(&path, backup.to_json())
+                .map_err(|error| format!("cannot save the backup {} ({error}): nothing written", path.display()))?;
+            path
+        }
+    };
+    let mut backup_path = path.display().to_string();
+    let _ = app.emit("log", format!("Rescue on {}: old limits saved to {backup_path}", describe_pack(connection)));
+    let results = low_voltage_rescue::write_in_order(&mut connection.link, battery.address, &plan.changes, |result| log_write_result(app, result));
+    let is_complete = is_every_write_good(&results, plan.changes.len());
+    let _ = app.emit("cell-limits", live_data::read_cell_voltage_limits(&mut connection.link, battery.address).ok());
+    // The first write failed and the read-back shows the pack unchanged: no rescue is active.
+    if let [first_result] = results.as_slice() {
+        if is_new_backup && !first_result.is_accepted && first_result.read_back_info.as_ref() == Some(&plan.changes[0].old_info) {
+            let _ = std::fs::remove_file(&path);
+            backup_path = String::new();
+        }
+    }
+    // The Settings tab must read again before it can write.
+    *state.settings_snapshot.lock().unwrap() = None;
+    Ok(LimitsWriteReport { backup_path, results, is_complete })
+}
+
 /// Technician: saves the old limits as JSON, then WRITES the planned rescue limits in order.
 #[tauri::command]
 async fn run_low_voltage_rescue(app: AppHandle, utc_offset_minutes: i32) -> Result<LimitsWriteReport, String> {
@@ -728,51 +824,262 @@ async fn run_low_voltage_rescue(app: AppHandle, utc_offset_minutes: i32) -> Resu
         if low_voltage_rescue::read_rescue_groups(&mut connection.link, battery.address)? != pending.old_infos {
             return Err("the limits changed since the rescue was worked out: nothing written".into());
         }
-        // First a copy of every setting on the pack, as a PBmsTools XML.
-        let settings = pace_settings::read_all_groups(&mut connection.link, battery.address);
-        if let Some(problem) = settings.problems.first() {
-            return Err(format!("could not copy the settings ({problem}): nothing written"));
-        }
-        let settings_copy = SettingsSnapshot {
-            port_name: battery.port_name.clone(),
-            address: battery.address,
-            serial_number: battery.serial_number.clone(),
-            infos: settings.infos,
-        };
-        let settings_path = save_settings_backup(&app, &settings_copy, "before_rescue", utc_offset_minutes)?;
-        let _ = app.emit("log", format!("Settings copied to {settings_path}"));
-        let unix_seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64);
-        let backup = RescueBackup::new(
-            &pending.plan,
-            &pending.old_infos,
-            &battery.serial_number,
-            &battery.model,
-            &battery.port_name,
-            &live_data::format_timestamp(unix_seconds, utc_offset_minutes),
-        )?;
-        let file_name = settings_file_name(&battery.serial_number, "rescue", utc_offset_minutes).replace(".xml", ".json");
-        let path = documents_folder(&app, BACKUPS_FOLDER)?.join(file_name);
-        std::fs::write(&path, backup.to_json()).map_err(|error| format!("cannot save the backup {} ({error}): nothing written", path.display()))?;
-        let backup_path = path.display().to_string();
-        let _ = app.emit("log", format!("Rescue on {}: old limits saved to {backup_path}", describe_pack(connection)));
-        let results =
-            low_voltage_rescue::write_in_order(&mut connection.link, battery.address, &pending.plan.changes, |result| log_write_result(&app, result));
-        let is_complete = is_every_write_good(&results, pending.plan.changes.len());
-        let _ = app.emit("cell-limits", live_data::read_cell_voltage_limits(&mut connection.link, battery.address).ok());
-        // The first write failed and the read-back shows the pack unchanged: no rescue is active.
-        let mut backup_path = backup_path;
-        if let [first_result] = results.as_slice() {
-            if !first_result.is_accepted && first_result.read_back_info.as_ref() == Some(&pending.plan.changes[0].old_info) {
-                let _ = std::fs::remove_file(&path);
-                backup_path = String::new();
-            }
-        }
-        // The Settings tab must read again before it can write.
-        *state.settings_snapshot.lock().unwrap() = None;
-        Ok(LimitsWriteReport { backup_path, results, is_complete })
+        let options = RescueOptions { is_full_settings_copy_wanted: true, is_repeat_allowed: false };
+        save_backups_and_write_limits(&app, &state, connection, &pending.old_infos, &pending.plan, utc_offset_minutes, options)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+// --- One-click unlock ---
+
+/// What the one-click button did.
+#[derive(serde::Serialize)]
+struct OneClickReport {
+    /// The battery it ran on.
+    pack: String,
+    /// The limit writes, or `None` when none were attempted.
+    limits: Option<LimitsWriteReport>,
+    /// Why no limits were written, or why the write could not start (empty when they were written).
+    limits_note: String,
+    /// Why a MOSFET did not switch on (empty when both were accepted).
+    switch_on_problem: String,
+    /// Both MOSFETs are on and every limit write that was attempted read back the same.
+    is_complete: bool,
+}
+
+/// WRITES the two control commands that switch the charge and discharge MOSFETs on.
+fn switch_both_mosfets_on(app: &AppHandle, connection: &mut Connection) -> Result<(), String> {
+    let address = connection.battery.address;
+    for action in [ControlAction::ChargeMosfetOn, ControlAction::DischargeMosfetOn] {
+        let (cid2, info) = action.request();
+        pace_calibration::send_write(&mut connection.link, address, cid2, &info).map_err(|problem| format!("{}: {problem}", action.title()))?;
+        let _ = app.emit("log", format!("{}: accepted (RTN 0)", action.title()));
+    }
+    Ok(())
+}
+
+/// Reads the live values and the under-voltage groups (read-only) and works out the rescue limits.
+fn plan_rescue_from_pack(connection: &mut Connection) -> Result<(BTreeMap<String, Vec<u8>>, RescuePlan), String> {
+    let address = connection.battery.address;
+    let live = live_data::read_live_data(&mut connection.link, address)?;
+    let old_infos = low_voltage_rescue::read_rescue_groups(&mut connection.link, address)?;
+    let plan = low_voltage_rescue::plan_rescue(lowest_cell_voltage_mv(&live)?, live.analog.pack_voltage_mv, &old_infos)?;
+    Ok((old_infos, plan))
+}
+
+/// Lowers the under-voltage protect and recover limits to just below the voltage the pack reads
+/// now, then switches both MOSFETs on so the battery reconnects. WRITES to the battery. The
+/// MOSFETs are switched on even when the limits are left alone or a write fails, because that is
+/// the point. Shared by the one-click button and catch mode.
+fn lower_limits_and_switch_on(
+    app: &AppHandle,
+    state: &AppState,
+    connection: &mut Connection,
+    utc_offset_minutes: i32,
+    options: RescueOptions,
+) -> OneClickReport {
+    let pack = describe_pack(connection);
+    let mut limits = None;
+    let mut limits_note = String::new();
+    // A second rescue would hide the first backup, so the limits are normally left alone when one
+    // is active; catch mode is allowed to try again, and then the first backup file is kept.
+    let has_active_backup = find_active_rescue_backup(app, &connection.battery.serial_number).is_some();
+    if has_active_backup && !options.is_repeat_allowed {
+        limits_note = "Rescue limits are already active on this pack: the limits were left alone.".into();
+    } else {
+        match plan_rescue_from_pack(connection) {
+            Ok((old_infos, plan)) => {
+                match save_backups_and_write_limits(app, state, connection, &old_infos, &plan, utc_offset_minutes, options) {
+                    Ok(report) => limits = Some(report),
+                    Err(problem) => limits_note = format!("Limits not written: {problem}"),
+                }
+            }
+            Err(reason) => limits_note = format!("Limits left as they are: {reason}"),
+        }
+    }
+    if !limits_note.is_empty() {
+        let _ = app.emit("log", limits_note.clone());
+    }
+    let switch_on_problem = switch_both_mosfets_on(app, connection).err().unwrap_or_default();
+    if !switch_on_problem.is_empty() {
+        let _ = app.emit("log", format!("Could not switch the output on - {switch_on_problem}"));
+    }
+    let is_complete = switch_on_problem.is_empty() && limits.as_ref().is_none_or(|report| report.is_complete);
+    OneClickReport { pack, limits, limits_note, switch_on_problem, is_complete }
+}
+
+/// One click, no password and no confirm box: lowers the under-voltage protect and recover limits
+/// to just below the voltage the pack reads now (saving a copy of every setting and the old limits
+/// first, exactly as the Low battery rescue does), then switches both MOSFETs on so the battery
+/// reconnects. WRITES to the battery.
+#[tauri::command]
+async fn lower_limits_and_switch_mosfets_on(app: AppHandle, utc_offset_minutes: i32) -> Result<OneClickReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut connection = state.connection.lock().unwrap();
+        let connection = running_connection(&mut connection)?;
+        let _ = app.emit("log", format!("One-click unlock on {}...", describe_pack(connection)));
+        let options = RescueOptions { is_full_settings_copy_wanted: true, is_repeat_allowed: false };
+        Ok(lower_limits_and_switch_on(&app, &state, connection, utc_offset_minutes, options))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// --- Catch mode: wait for a dying pack to wake up, then write at once ---
+
+/// How long the catch thread waits before opening the port again.
+const CATCH_RETRY_PAUSE: Duration = Duration::from_millis(150);
+
+/// What catch mode tries, over and over, until it is stopped.
+#[derive(Clone)]
+struct CatchRequest {
+    /// The port to watch; empty means every port that is there.
+    port_name: String,
+    /// 0 means try every PACE baud rate.
+    baud_rate: u32,
+    address: u8,
+    utc_offset_minutes: i32,
+}
+
+/// What the UI shows while catch mode runs.
+#[derive(Clone, serde::Serialize)]
+struct CatchStatus {
+    is_running: bool,
+    attempt_count: u32,
+    note: String,
+}
+
+fn report_catch_status(app: &AppHandle, is_running: bool, attempt_count: u32, note: &str) {
+    let _ = app.emit("catch-status", CatchStatus { is_running, attempt_count, note: note.to_string() });
+}
+
+/// The ports worth trying this round. A named port that is not there yet gives an empty list,
+/// which is normal: a pack that switches off takes its USB serial port with it.
+fn catch_candidates(port_name: &str) -> Vec<PortCandidate> {
+    let candidates = port_scanner::list_candidate_ports();
+    if port_name.is_empty() {
+        return candidates;
+    }
+    candidates.into_iter().filter(|candidate| candidate.port_name == port_name).collect()
+}
+
+/// One log line saying what catch mode managed in the few seconds it had.
+fn describe_one_click_report(report: &OneClickReport) -> String {
+    let limits = match &report.limits {
+        Some(limits) if limits.is_complete => "limits lowered and read back".to_string(),
+        Some(limits) => format!("limits only part written ({})", describe_write_failure(limits)),
+        None => report.limits_note.clone(),
+    };
+    let output = if report.switch_on_problem.is_empty() {
+        "both MOSFETs switched on".to_string()
+    } else {
+        format!("output NOT switched on: {}", report.switch_on_problem)
+    };
+    format!("{limits}; {output}")
+}
+
+/// The first group that was refused or did not read back the same.
+fn describe_write_failure(report: &LimitsWriteReport) -> String {
+    report
+        .results
+        .iter()
+        .find(|result| result.problem.is_some() || !result.does_read_back_match)
+        .map(|result| format!("{}: {}", result.title, result.problem.clone().unwrap_or_else(|| "read-back differs".into())))
+        .unwrap_or_else(|| "not every group was written".into())
+}
+
+/// Opens the port again and again until a battery answers, then WRITES the rescue limits and
+/// switches both MOSFETs on straight away, with no password and no confirm box: arming catch mode
+/// is the consent. A pack that is still awake afterwards stays connected and catch mode stops; a
+/// pack that switched off again mid-write is simply caught the next time it powers up.
+fn catch_until_stopped(app: AppHandle, request: CatchRequest, generation: u64) {
+    let state = app.state::<AppState>();
+    let is_current =
+        || state.is_catching.load(Ordering::SeqCst) && state.catch_generation.load(Ordering::SeqCst) == generation;
+    let baud_rates: Vec<u32> = if request.baud_rate == 0 {
+        port_scanner::PACE_BAUD_RATES.to_vec()
+    } else {
+        vec![request.baud_rate]
+    };
+    let watched = if request.port_name.is_empty() { "any port".to_string() } else { request.port_name.clone() };
+    let mut attempt_count = 0u32;
+    while is_current() {
+        let candidates = catch_candidates(&request.port_name);
+        if candidates.is_empty() {
+            report_catch_status(&app, true, attempt_count, &format!("waiting for {watched} to appear"));
+            std::thread::sleep(CATCH_RETRY_PAUSE);
+            continue;
+        }
+        for candidate in candidates {
+            if !is_current() {
+                break;
+            }
+            attempt_count += 1;
+            report_catch_status(&app, true, attempt_count, &format!("listening on {}", candidate.port_name));
+            let Ok(mut connection) = port_scanner::catch_waking_battery(&candidate, &baud_rates, request.address) else {
+                continue;
+            };
+            let pack = describe_pack(&connection);
+            let _ = app.emit("log", format!("Caught {pack} after {attempt_count} tries: writing now."));
+            report_catch_status(&app, true, attempt_count, &format!("caught {pack}: writing"));
+            let options = RescueOptions { is_full_settings_copy_wanted: false, is_repeat_allowed: true };
+            let report = lower_limits_and_switch_on(&app, &state, &mut connection, request.utc_offset_minutes, options);
+            let address = connection.battery.address;
+            let is_still_awake = port_scanner::read_analog(&mut connection.link, address).is_ok();
+            let _ = app.emit("log", format!("Catch: {}.", describe_one_click_report(&report)));
+            if is_still_awake {
+                state.is_catching.store(false, Ordering::SeqCst);
+                let _ = app.emit("log", format!("{pack} is still awake: catch mode stopped, the pack is connected."));
+                report_catch_status(&app, false, attempt_count, &format!("caught {pack}"));
+                set_connection(&app, &state, connection);
+                return;
+            }
+            // It switched off again: the port closes with the connection and the next round waits
+            // for the pack to power up once more.
+            let _ = app.emit("log", "The pack switched off again. Waiting for it to power up.".to_string());
+        }
+        std::thread::sleep(CATCH_RETRY_PAUSE);
+    }
+    report_catch_status(&app, false, attempt_count, "stopped");
+}
+
+/// Arms catch mode. Closes the battery connection (the port must be free), then opens the port
+/// over and over; the first battery that answers is WRITTEN to at once, with no password and no
+/// confirm box. For a pack that switches itself off seconds after it is powered up.
+#[tauri::command]
+fn start_catching(
+    app: AppHandle,
+    state: State<AppState>,
+    port_name: String,
+    baud_rate: u32,
+    address: u8,
+    utc_offset_minutes: i32,
+) -> Result<(), String> {
+    // Also stops any catch thread that is already running.
+    close_connections(&app, &state);
+    let generation = state.catch_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    state.is_catching.store(true, Ordering::SeqCst);
+    let watched = if port_name.is_empty() { "every port".to_string() } else { port_name.clone() };
+    let _ = app.emit(
+        "log",
+        format!("Catch mode armed on {watched}: the next battery that answers gets the rescue limits and both MOSFETs on."),
+    );
+    report_catch_status(&app, true, 0, &format!("listening on {watched}"));
+    let request = CatchRequest { port_name, baud_rate, address, utc_offset_minutes };
+    let app_for_thread = app.clone();
+    std::thread::spawn(move || catch_until_stopped(app_for_thread, request, generation));
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_catching(app: AppHandle, state: State<AppState>) {
+    let was_running = state.is_catching.swap(false, Ordering::SeqCst);
+    if was_running {
+        let _ = app.emit("log", "Catch mode stopped.");
+    }
+    report_catch_status(&app, false, 0, "off");
 }
 
 /// What Restore will write back, with no serial I/O: the rescue backup of the connected pack, or,
@@ -879,30 +1186,170 @@ fn check_firmware_file(state: State<AppState>, file_name: String, bytes: Vec<u8>
     firmware_file::check_firmware_file(&file_name, &bytes, connected_pack_model(&state).as_deref())
 }
 
-/// Admin: checks the file again, then sends only the plain image (an OTA wrapper is removed first).
-#[tauri::command]
-async fn repair(app: AppHandle, port_name: String, file_name: String, bytes: Vec<u8>) -> Result<bool, String> {
-    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
-    let check = firmware_file::check_firmware_file(&file_name, &bytes, connected_pack_model(&app.state::<AppState>()).as_deref());
+/// Checks the file again (with the connected pack's model); `Err` lists why it is refused.
+fn check_file_before_sending(state: &AppState, file_name: &str, bytes: &[u8]) -> Result<FirmwareCheck, String> {
+    let check = firmware_file::check_firmware_file(file_name, bytes, connected_pack_model(state).as_deref());
     if !check.is_usable {
         let problems: Vec<String> = check.items.iter().filter(|item| !item.is_ok).map(|item| format!("{}: {}", item.name, item.detail)).collect();
         return Err(format!("file refused, nothing sent. {}", problems.join("; ")));
     }
+    Ok(check)
+}
+
+fn log_file_to_send(reporter: &EventReporter, file_name: &str, check: &FirmwareCheck) {
+    reporter.log(&format!(
+        "File: {file_name}, {:?}, sending {} bytes, version {}, SHA-256 {}",
+        check.kind,
+        check.image.len(),
+        check.version.as_deref().unwrap_or("?"),
+        check.image_sha256
+    ));
+}
+
+/// Admin: the normal update of the connected pack. The app is told to jump to the bootloader,
+/// then only the plain image is sent (an OTA wrapper is removed first). No unstick routine.
+#[tauri::command]
+async fn update_firmware(app: AppHandle, file_name: String, bytes: Vec<u8>) -> Result<bool, String> {
+    let state = app.state::<AppState>();
+    require_access(&state, AccessLevel::Admin)?;
+    let battery = state.connection.lock().unwrap().as_ref().map(|connection| connection.battery.clone()).ok_or("connect to the battery first")?;
+    let check = check_file_before_sending(&state, &file_name, &bytes)?;
+    let model_code = check.model_code.clone().ok_or("the file name has no PACE model code (like P21939V400-52488)")?;
     tauri::async_runtime::spawn_blocking(move || {
-        // The recovery opens the port itself, so let go of it first.
-        close_connections(&app, &app.state::<AppState>());
+        let state = app.state::<AppState>();
+        // The update opens the port itself, so let go of it first.
+        close_connections(&app, &state);
+        *state.bootloader_console.lock().unwrap() = None;
         let reporter = EventReporter { app };
-        reporter.log(&format!(
-            "File: {file_name}, {:?}, sending {} bytes, version {}, SHA-256 {}",
-            check.kind,
-            check.image.len(),
-            check.version.as_deref().unwrap_or("?"),
-            check.image_sha256
-        ));
-        Repairer::new(&reporter, port_name).run(&check.image)
+        log_file_to_send(&reporter, &file_name, &check);
+        let is_in_bootloader = battery.state == BatteryState::InBootloader;
+        Repairer::new(&reporter, battery.port_name).update(battery.address, battery.baud_rate, &model_code, &check.image, is_in_bootloader)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Admin: recovery of a pack stuck in the bootloader (with the unstick routine).
+#[tauri::command]
+async fn repair(app: AppHandle, port_name: String, file_name: String, bytes: Vec<u8>) -> Result<bool, String> {
+    let state = app.state::<AppState>();
+    require_access(&state, AccessLevel::Admin)?;
+    let check = check_file_before_sending(&state, &file_name, &bytes)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        // The recovery opens the port itself, so let go of it first.
+        close_connections(&app, &state);
+        *state.bootloader_console.lock().unwrap() = None;
+        let reporter = EventReporter { app };
+        log_file_to_send(&reporter, &file_name, &check);
+        Repairer::new(&reporter, port_name).recover(&check.image)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// --- Recovery: bootloader console ---
+
+/// Admin: opens the port for sending bootloader commands by hand (closes the battery connection).
+#[tauri::command]
+async fn console_open(app: AppHandle, port_name: String, baud_rate: u32) -> Result<String, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        close_connections(&app, &state);
+        let mut console = state.bootloader_console.try_lock().map_err(|_| "the console is busy (a sweep is running)".to_string())?;
+        *console = None;
+        *console = Some(BootloaderConsole::open(&port_name, baud_rate)?);
+        Ok(format!("Console open on {port_name} at {baud_rate} baud."))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Stops a running sweep; the port closes when it has stopped.
+#[tauri::command]
+fn console_close(state: State<AppState>) {
+    state.is_console_sweep_cancelled.store(true, Ordering::SeqCst);
+    *state.bootloader_console.lock().unwrap() = None;
+}
+
+fn with_console<T>(state: &AppState, action: impl FnOnce(&mut BootloaderConsole) -> Result<T, String>) -> Result<T, String> {
+    let mut console = state.bootloader_console.try_lock().map_err(|_| "the console is busy (a sweep is running)".to_string())?;
+    action(console.as_mut().ok_or("open the console first")?)
+}
+
+/// Admin: sends `AA 55 command LEN data XOR` and returns the exchange as one log line.
+#[tauri::command]
+async fn console_send_command(app: AppHandle, command: u8, data_hex: String, timeout_ms: u64) -> Result<String, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
+    let data = bootloader::parse_hex_bytes(&data_hex)?;
+    if data.len() > 255 {
+        return Err(format!("{} data bytes; a frame holds at most 255", data.len()));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        with_console(&app.state::<AppState>(), |console| {
+            let exchange = console.send_command(command, &data, Duration::from_millis(timeout_ms))?;
+            Ok(format!("{command:02X} {}", exchange.describe()))
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Admin: sends raw bytes as typed (e.g. 140 × FF, or a PACE `~` frame) and returns the exchange.
+#[tauri::command]
+async fn console_send_raw(app: AppHandle, bytes_hex: String, timeout_ms: u64) -> Result<String, String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
+    let bytes = bootloader::parse_hex_bytes(&bytes_hex)?;
+    if bytes.is_empty() {
+        return Err("nothing to send".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        with_console(&app.state::<AppState>(), |console| Ok(format!("raw {}", console.send_raw(&bytes, Duration::from_millis(timeout_ms))?.describe())))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Admin: sends a range of commands once each; every reply goes to the log. Stop with `console_stop`.
+#[tauri::command]
+async fn console_sweep(app: AppHandle, plan: SweepPlan) -> Result<(), String> {
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
+    if plan.first_command > plan.last_command {
+        return Err("the first command is after the last".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.is_console_sweep_cancelled.store(false, Ordering::SeqCst);
+        let reporter = EventReporter { app: app.clone() };
+        with_console(&state, |console| console.sweep(&plan, &reporter, &|| state.is_console_sweep_cancelled.load(Ordering::SeqCst)))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn console_stop(state: State<AppState>) {
+    state.is_console_sweep_cancelled.store(true, Ordering::SeqCst);
+}
+
+/// Console preset data from the checked image: the length for 0x62 and one block for 0x63.
+#[derive(serde::Serialize)]
+struct ConsoleFileData {
+    length_hex: String,
+    block_hex: String,
+}
+
+#[tauri::command]
+fn console_file_data(state: State<AppState>, file_name: String, bytes: Vec<u8>, offset: usize) -> Result<ConsoleFileData, String> {
+    let check = check_file_before_sending(&state, &file_name, &bytes)?;
+    if offset >= check.image.len() || offset % bootloader::BLOCK_SIZE != 0 {
+        return Err(format!("the offset must be a multiple of 128 below {}", check.image.len()));
+    }
+    Ok(ConsoleFileData {
+        length_hex: bootloader::hex_with_spaces(&(check.image.len() as u32).to_be_bytes(), 4),
+        block_hex: bootloader::hex_with_spaces(&bootloader::build_block_data(&check.image, offset), usize::MAX),
+    })
 }
 
 // --- Calibration and control ---
@@ -1132,7 +1579,7 @@ fn stop_history_read(state: State<AppState>) {
     state.is_history_read_cancelled.store(true, Ordering::SeqCst);
 }
 
-/// Saves the last history read as `Documents\PACE BMS Repair\history\<SN>_history_<date>.csv`.
+/// Saves the last history read as `Documents\Solis Storage Tools\history\<SN>_history_<date>.csv`.
 #[tauri::command]
 fn export_history_csv(app: AppHandle, state: State<AppState>, utc_offset_minutes: i32) -> Result<String, String> {
     let records = state.history_records.lock().unwrap();
@@ -1157,6 +1604,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             list_ports,
+            get_last_port,
             connect_auto,
             choose_battery,
             connect_manual,
@@ -1188,10 +1636,21 @@ fn main() {
             export_history_csv,
             plan_low_voltage_rescue,
             run_low_voltage_rescue,
+            lower_limits_and_switch_mosfets_on,
+            start_catching,
+            stop_catching,
             get_rescue_status,
             restore_normal_limits,
             check_firmware_file,
-            repair
+            update_firmware,
+            repair,
+            console_open,
+            console_close,
+            console_send_command,
+            console_send_raw,
+            console_sweep,
+            console_stop,
+            console_file_data
         ])
         .run(tauri::generate_context!())
         .expect("failed to start");

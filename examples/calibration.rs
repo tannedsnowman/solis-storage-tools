@@ -8,10 +8,10 @@
 
 use std::time::{Duration, Instant};
 
-use pace_bms_repair::pace_calibration::{self, CalibrationTarget};
-use pace_bms_repair::pace_commands;
-use pace_bms_repair::pace_frame;
-use pace_bms_repair::serial_link::SerialLink;
+use solis_storage_tools::pace_calibration::{self, CalibrationTarget};
+use solis_storage_tools::pace_commands;
+use solis_storage_tools::pace_frame;
+use solis_storage_tools::serial_link::SerialLink;
 
 fn main() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();

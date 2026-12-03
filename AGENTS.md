@@ -1,4 +1,4 @@
-# Agent instructions: PACE BMS Repair (Tauri app)
+# Agent instructions: Solis Storage Tools (Tauri app)
 
 A small Windows tool for PACE 16S BMS packs (board SST22-1887 / P16S200A, Nations N32G455). It talks RS232 (USB-serial) to the battery to: poll live data, read/write/import/export settings, update the firmware, and recover a bricked pack through the PACE bootloader. Start with [docs/HANDOFF.md](docs/HANDOFF.md).
 
@@ -19,7 +19,7 @@ Whole words (`batteryVoltage`, not `batV`). Functions start with a verb and say 
 
 ## Code
 
-- Rust + Tauri 2, no Node build step: the UI is plain HTML/JS in `ui/` using `window.__TAURI__`. Build with `cargo build --release`; the exe is `target/release/pace-bms-repair.exe`.
+- Rust + Tauri 2, no Node build step: the UI is plain HTML/JS in `ui/` using `window.__TAURI__`. Build with `cargo build --release`; the exe is `target/release/solis-storage-tools.exe`.
 - Keep the exe small (no big crates without a reason). Serial I/O runs on blocking threads (`spawn_blocking`); the UI hears about progress through events (`log`, `progress`).
 - The protocol code goes in its own modules (no Tauri types in them), so it can be tested without the UI.
 - `reference/decompiled/` is the decompiled PACE tools (gitignored, local only). Read it for the protocol; don't copy large chunks of it.
