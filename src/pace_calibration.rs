@@ -223,6 +223,71 @@ pub fn capacity_for_state_of_charge(capacity: &CapacityInfo, state_of_charge_per
     Ok(CapacityInfo { remaining_capacity_mah: remaining_capacity_mah as u32, ..*capacity })
 }
 
+// --- SOC from resting voltage ---
+
+/// LFP (LiFePO4) resting cell voltage → SOC, about 25 °C. Between points the SOC is interpolated.
+const LFP_RESTING_VOLTAGE_TO_STATE_OF_CHARGE: [(u16, u8); 11] = [
+    (2500, 0),
+    (3000, 10),
+    (3200, 20),
+    (3220, 30),
+    (3250, 40),
+    (3260, 50),
+    (3270, 60),
+    (3300, 70),
+    (3320, 80),
+    (3350, 90),
+    (3400, 100),
+];
+/// Above this much current (either way) the pack is not resting, so its voltage is not the resting voltage.
+const MAXIMUM_RESTING_CURRENT_MA: i32 = 1000;
+/// Between these SOCs the LFP curve is almost flat: a few mV is many %, so the estimate is rough.
+const FLAT_VOLTAGE_RANGE_PERCENT: (u8, u8) = (20, 90);
+
+/// A SOC worked out from the resting cell voltage, for when the BMS's Ah count is wrong
+/// (for example, the pack was charged on the battery side of the current shunt).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VoltageStateOfChargeEstimate {
+    pub state_of_charge_percent: u8,
+    pub average_cell_voltage_mv: u16,
+    pub is_resting: bool,
+    /// True in the flat middle of the curve, where the estimate is only rough.
+    pub is_in_flat_range: bool,
+}
+
+/// SOC for one LFP resting cell voltage, from the table above.
+pub fn lfp_state_of_charge_for_resting_voltage(cell_voltage_mv: u16) -> u8 {
+    let table = &LFP_RESTING_VOLTAGE_TO_STATE_OF_CHARGE;
+    if cell_voltage_mv <= table[0].0 {
+        return table[0].1;
+    }
+    for pair in table.windows(2) {
+        let ((low_mv, low_percent), (high_mv, high_percent)) = (pair[0], pair[1]);
+        if cell_voltage_mv <= high_mv {
+            let fraction = (cell_voltage_mv - low_mv) as f64 / (high_mv - low_mv) as f64;
+            return (low_percent as f64 + fraction * (high_percent - low_percent) as f64).round() as u8;
+        }
+    }
+    100
+}
+
+/// Estimates SOC from the average cell voltage. Read-only: the caller writes it with A7 if the owner agrees.
+pub fn estimate_state_of_charge_from_voltage(analog: &AnalogData) -> Option<VoltageStateOfChargeEstimate> {
+    if analog.cell_voltages_mv.is_empty() {
+        return None;
+    }
+    let total_mv: u32 = analog.cell_voltages_mv.iter().map(|&voltage_mv| voltage_mv as u32).sum();
+    let average_cell_voltage_mv = (total_mv / analog.cell_voltages_mv.len() as u32) as u16;
+    let state_of_charge_percent = lfp_state_of_charge_for_resting_voltage(average_cell_voltage_mv);
+    let (flat_low, flat_high) = FLAT_VOLTAGE_RANGE_PERCENT;
+    Some(VoltageStateOfChargeEstimate {
+        state_of_charge_percent,
+        average_cell_voltage_mv,
+        is_resting: analog.current_ma.abs() <= MAXIMUM_RESTING_CURRENT_MA,
+        is_in_flat_range: state_of_charge_percent > flat_low && state_of_charge_percent < flat_high,
+    })
+}
+
 /// A5: the "intermittent charge limit" (PBmsTools `SetCapacityReleasePercentage`), 75–96 %.
 pub fn build_intermittent_charge_limit_info(limit_percent: u8) -> Result<Vec<u8>, String> {
     let (minimum, maximum) = INTERMITTENT_CHARGE_LIMIT_RANGE_PERCENT;
@@ -575,6 +640,36 @@ mod tests {
 
     fn analog_with_current(current_ma: i32) -> AnalogData {
         AnalogData { current_ma, ..fixture_analog() }
+    }
+
+    #[test]
+    fn maps_lfp_resting_voltage_to_state_of_charge() {
+        assert_eq!(lfp_state_of_charge_for_resting_voltage(2000), 0);
+        assert_eq!(lfp_state_of_charge_for_resting_voltage(2500), 0);
+        assert_eq!(lfp_state_of_charge_for_resting_voltage(2750), 5);
+        assert_eq!(lfp_state_of_charge_for_resting_voltage(3260), 50);
+        assert_eq!(lfp_state_of_charge_for_resting_voltage(3375), 95);
+        assert_eq!(lfp_state_of_charge_for_resting_voltage(3400), 100);
+        assert_eq!(lfp_state_of_charge_for_resting_voltage(3600), 100);
+    }
+
+    #[test]
+    fn estimates_state_of_charge_from_voltage() {
+        let full = AnalogData { cell_voltages_mv: vec![3400, 3420, 3410, 3410], current_ma: 200, ..fixture_analog() };
+        let estimate = estimate_state_of_charge_from_voltage(&full).unwrap();
+        assert_eq!(estimate.average_cell_voltage_mv, 3410);
+        assert_eq!(estimate.state_of_charge_percent, 100);
+        assert!(estimate.is_resting);
+        assert!(!estimate.is_in_flat_range);
+
+        let middle = AnalogData { cell_voltages_mv: vec![3260; 16], current_ma: -5000, ..fixture_analog() };
+        let estimate = estimate_state_of_charge_from_voltage(&middle).unwrap();
+        assert_eq!(estimate.state_of_charge_percent, 50);
+        assert!(!estimate.is_resting);
+        assert!(estimate.is_in_flat_range);
+
+        let no_cells = AnalogData { cell_voltages_mv: vec![], ..fixture_analog() };
+        assert!(estimate_state_of_charge_from_voltage(&no_cells).is_none());
     }
 
     #[test]

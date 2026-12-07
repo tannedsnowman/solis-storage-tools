@@ -1030,12 +1030,36 @@ function showCapacity(capacity) {
     ? Math.round(capacity.remaining_capacity_mah * 100 / capacity.full_capacity_mah) : "";
 }
 
+let voltageStateOfCharge = null;
+
+function showVoltageStateOfCharge(estimate) {
+  voltageStateOfCharge = estimate;
+  const text = element("soc-voltage-estimate");
+  if (!estimate) {
+    text.textContent = "Press Read.";
+    return;
+  }
+  const notes = [];
+  if (!estimate.is_resting) notes.push("current is flowing: wait until it rests");
+  if (estimate.is_in_flat_range) notes.push("flat part of the curve: rough guess");
+  text.textContent = `${estimate.state_of_charge_percent} % (average cell ${(estimate.average_cell_voltage_mv / 1000).toFixed(3)} V)` +
+    (notes.length ? ` — ${notes.join("; ")}` : "");
+}
+
+element("soc-voltage-use").onclick = () => {
+  if (!voltageStateOfCharge) return log("Press Read first.");
+  if (!voltageStateOfCharge.is_resting) log("Warning: current is flowing, so the voltage SOC may be wrong.");
+  element("soc-new").value = voltageStateOfCharge.state_of_charge_percent;
+  log(`SOC box set to ${voltageStateOfCharge.state_of_charge_percent} % from voltage. Press Set SOC to write it.`);
+};
+
 function showClock(text) {
   element("clock-pack").textContent = text ?? "";
 }
 
 function resetCalibrationView() {
   showCapacity(null);
+  showVoltageStateOfCharge(null);
   showClock(null);
   for (const row of calibrationRows) {
     row.querySelector(".pack-value").textContent = "";
@@ -1085,6 +1109,7 @@ element("calibration-read").onclick = async () => {
     const values = await invoke("read_calibration_values");
     showCalibrationReadings(values.analog);
     showCapacity(values.capacity);
+    showVoltageStateOfCharge(values.voltage_state_of_charge);
     showClock(values.clock && formatClock(values.clock));
     calibrationStatus.textContent = `Read at ${new Date().toLocaleTimeString()}` +
       (values.problems.length ? `; ${values.problems.join("; ")}` : ".");
@@ -1313,7 +1338,13 @@ function requiredLevelOf(button) {
   return { technician: "Technician", admin: "Admin" }[button.dataset.access] ?? "Locked";
 }
 
-/** Greys out every `data-access` button the current level may not use. */
+/** `data-show="technician"` or `"admin"` on any element (tabs, panels): the level needed to see it. */
+function shownLevelOf(item) {
+  return { technician: "Technician", admin: "Admin" }[item.dataset.show] ?? "Locked";
+}
+
+/** Hides every `data-access` button and `data-show` element the current level may not use, so end
+ *  customers (no password) see only the live data and the wake-up button. */
 function showAccess(status) {
   const wasUnlocked = accessLevel !== "Locked";
   accessLevel = status.level;
@@ -1323,13 +1354,16 @@ function showAccess(status) {
   padlockButton.classList.toggle("unlocked", isUnlocked);
   padlockButton.title = isUnlocked
     ? `Click to lock. Locks by itself after ${Math.ceil(status.seconds_until_lock / 60)} min without use.`
-    : "Unlock to write settings, calibrate or update firmware";
+    : "Service passwords: Technician for firmware, Admin for settings";
   for (const button of document.querySelectorAll("[data-access]")) {
     const requiredLevel = requiredLevelOf(button);
     const allowed = isAllowed(requiredLevel);
+    button.hidden = !allowed;
     button.disabled = !allowed || busyButtons.has(button);
-    button.title = allowed ? "" : `Unlock to use (${requiredLevel})`;
   }
+  for (const item of document.querySelectorAll("[data-show]")) item.hidden = !isAllowed(shownLevelOf(item));
+  const activeTab = document.querySelector(".tab.active");
+  if (activeTab?.hidden) showTab("live");
   updateRescueBanner();
 }
 
@@ -1617,9 +1651,8 @@ function updateRescueBanner() {
   element("rescue-banner-text").textContent = isReady
     ? `${what}. The pack is charged: restore the normal limits now.`
     : `${what}: charge the battery, then restore after charging (${describeRestoreTarget(rescueStatus)}).`;
-  const isTechnician = isAllowed("Technician");
-  rescueRestoreButton.disabled = !isReady || !isTechnician || busyButtons.has(rescueRestoreButton);
-  rescueRestoreButton.title = !isTechnician ? "Unlock to use (Technician)" : isReady ? "" : "Charge first: " + describeRestoreTarget(rescueStatus);
+  rescueRestoreButton.disabled = !isReady || busyButtons.has(rescueRestoreButton);
+  rescueRestoreButton.title = isReady ? "" : "Charge first: " + describeRestoreTarget(rescueStatus);
 }
 
 /** Looks for a rescue backup of the connected pack (no serial I/O). */

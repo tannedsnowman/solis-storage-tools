@@ -88,6 +88,7 @@ Import only fills the form. Pressing Write then sends every group.
 - **Capacity**: set A7, read A6. Remaining, full and design, each u16 / 10.
 - **A5** (`SetCapacityReleasePercentage`): in the OT057 UI this is the "intermittent charge limit", 75–96 %, 1 byte. It does not set SOC; SOC is remaining / full, so set the remaining capacity with A7.
 - Units in PbmsTools (OT057): voltages in mV (A9, AD sent as is); currents in mA, sent / 10 (AC, AA, AB); capacity in mAh, sent / 10. A6 on our pack: 29.91 / 100.80 / 105.00 Ah.
+- **SOC from voltage** (our tool, not PACE): when the pack was charged or discharged around the shunt, the Ah count is wrong. The Calibration tab estimates SOC from the resting average cell voltage (LFP table in `pace_calibration.rs`), and Set SOC writes it with A7. Only reliable near full (≥ 3.40 V/cell) or empty; 20–90 % is flat.
 - **RTC**: set B2, read B1. `YY-2000 M D h m s`.
 - **Temperature**: not in V27. OT057 has extra coefficients around line 3436.
 

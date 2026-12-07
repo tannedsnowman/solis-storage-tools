@@ -19,11 +19,11 @@ const SALT_LENGTH: usize = 16;
 /// What the user may do. Each level includes the ones below it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 pub enum AccessLevel {
-    /// View, poll, export.
+    /// End customers: view, poll, export, 1-click wake-up.
     Locked,
-    /// Write settings, calibration, low-voltage rescue.
+    /// Firmware update and automatic recovery (the light password).
     Technician,
-    /// Firmware update, recovery, restore defaults, serial numbers, MOSFET control.
+    /// Everything: settings, calibration, rescue, serial numbers, MOSFETs, bootloader console.
     Admin,
 }
 

@@ -539,10 +539,10 @@ fn check_settings(state: State<AppState>, values: SettingValues) -> Result<Write
     Ok(pace_settings::plan_write(&snapshot.infos, &values))
 }
 
-/// Technician: saves a backup, WRITES the changed groups, then reads each one back.
+/// Admin: saves a backup, WRITES the changed groups, then reads each one back.
 #[tauri::command]
 async fn write_settings(app: AppHandle, values: SettingValues, utc_offset_minutes: i32) -> Result<SettingsWriteReport, String> {
-    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let mut connection = state.connection.lock().unwrap();
@@ -807,10 +807,10 @@ fn save_backups_and_write_limits(
     Ok(LimitsWriteReport { backup_path, results, is_complete })
 }
 
-/// Technician: saves the old limits as JSON, then WRITES the planned rescue limits in order.
+/// Admin: saves the old limits as JSON, then WRITES the planned rescue limits in order.
 #[tauri::command]
 async fn run_low_voltage_rescue(app: AppHandle, utc_offset_minutes: i32) -> Result<LimitsWriteReport, String> {
-    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let pending = state.pending_rescue.lock().unwrap().take().ok_or("work out the rescue first")?;
@@ -1108,11 +1108,11 @@ fn get_rescue_status(app: AppHandle, state: State<AppState>, cell_under_voltage_
     })
 }
 
-/// Technician: once the pack is charged above the recover values, WRITES the saved limits back,
+/// Anyone: once the pack is charged above the recover values, WRITES the saved limits back,
 /// or the safe defaults when there is no backup.
 #[tauri::command]
 async fn restore_normal_limits(app: AppHandle) -> Result<LimitsWriteReport, String> {
-    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    // No password: it only puts the safer limits back (the 1-click wake-up has no password either).
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let mut connection = state.connection.lock().unwrap();
@@ -1206,12 +1206,12 @@ fn log_file_to_send(reporter: &EventReporter, file_name: &str, check: &FirmwareC
     ));
 }
 
-/// Admin: the normal update of the connected pack. The app is told to jump to the bootloader,
+/// Technician: the normal update of the connected pack. The app is told to jump to the bootloader,
 /// then only the plain image is sent (an OTA wrapper is removed first). No unstick routine.
 #[tauri::command]
 async fn update_firmware(app: AppHandle, file_name: String, bytes: Vec<u8>) -> Result<bool, String> {
     let state = app.state::<AppState>();
-    require_access(&state, AccessLevel::Admin)?;
+    require_access(&state, AccessLevel::Technician)?;
     let battery = state.connection.lock().unwrap().as_ref().map(|connection| connection.battery.clone()).ok_or("connect to the battery first")?;
     let check = check_file_before_sending(&state, &file_name, &bytes)?;
     let model_code = check.model_code.clone().ok_or("the file name has no PACE model code (like P21939V400-52488)")?;
@@ -1229,11 +1229,11 @@ async fn update_firmware(app: AppHandle, file_name: String, bytes: Vec<u8>) -> R
     .map_err(|error| error.to_string())?
 }
 
-/// Admin: recovery of a pack stuck in the bootloader (with the unstick routine).
+/// Technician: recovery of a pack stuck in the bootloader (with the unstick routine).
 #[tauri::command]
 async fn repair(app: AppHandle, port_name: String, file_name: String, bytes: Vec<u8>) -> Result<bool, String> {
     let state = app.state::<AppState>();
-    require_access(&state, AccessLevel::Admin)?;
+    require_access(&state, AccessLevel::Technician)?;
     let check = check_file_before_sending(&state, &file_name, &bytes)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -1359,6 +1359,7 @@ struct CalibrationValues {
     analog: AnalogData,
     capacity: Option<CapacityInfo>,
     clock: Option<ClockTime>,
+    voltage_state_of_charge: Option<pace_calibration::VoltageStateOfChargeEstimate>,
     problems: Vec<String>,
 }
 
@@ -1401,16 +1402,17 @@ async fn read_calibration_values(app: AppHandle) -> Result<CalibrationValues, St
         let mut problems = Vec::new();
         let capacity = pace_calibration::read_capacity(&mut connection.link, address).map_err(|problem| problems.push(problem)).ok();
         let clock = pace_calibration::read_clock(&mut connection.link, address).map_err(|problem| problems.push(problem)).ok();
-        Ok(CalibrationValues { analog, capacity, clock, problems })
+        let voltage_state_of_charge = pace_calibration::estimate_state_of_charge_from_voltage(&analog);
+        Ok(CalibrationValues { analog, capacity, clock, voltage_state_of_charge, problems })
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
-/// Technician: checks the measured value against the live reading, WRITES the calibration, re-reads.
+/// Admin: checks the measured value against the live reading, WRITES the calibration, re-reads.
 #[tauri::command]
 async fn calibrate(app: AppHandle, target: CalibrationTarget, measured: i64) -> Result<BeforeAfter<i64>, String> {
-    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let mut connection = state.connection.lock().unwrap();
@@ -1430,14 +1432,14 @@ async fn calibrate(app: AppHandle, target: CalibrationTarget, measured: i64) -> 
     .map_err(|error| error.to_string())?
 }
 
-/// Technician: WRITES remaining/full/design capacity (A7), or only the SOC when `state_of_charge_percent` is given.
+/// Admin: WRITES remaining/full/design capacity (A7), or only the SOC when `state_of_charge_percent` is given.
 #[tauri::command]
 async fn write_capacity(
     app: AppHandle,
     capacity: Option<CapacityInfo>,
     state_of_charge_percent: Option<u8>,
 ) -> Result<BeforeAfter<CapacityInfo>, String> {
-    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let mut connection = state.connection.lock().unwrap();
@@ -1460,10 +1462,10 @@ async fn write_capacity(
     .map_err(|error| error.to_string())?
 }
 
-/// Technician: WRITES the pack clock (B2), then reads it back.
+/// Admin: WRITES the pack clock (B2), then reads it back.
 #[tauri::command]
 async fn set_clock(app: AppHandle, time: ClockTime) -> Result<BeforeAfter<String>, String> {
-    require_access(&app.state::<AppState>(), AccessLevel::Technician)?;
+    require_access(&app.state::<AppState>(), AccessLevel::Admin)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let mut connection = state.connection.lock().unwrap();

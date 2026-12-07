@@ -74,7 +74,7 @@ No password, no confirm box — one press, because on site you often have only s
 
 - The yellow banner stays until the limits are put back. It survives closing the app and reconnecting.
 - **Start charging now.** The pack is running on lowered protection.
-- When it is charged (the banner says the target: lowest cell and pack voltage), press **Restore normal limits**. It is greyed out until the pack is charged enough. This needs the Technician password.
+- When it is charged (the banner says the target: lowest cell and pack voltage), press **Restore normal limits**. It is greyed out until the pack is charged enough. No password is needed.
 - Do not leave site with the banner showing and the pack uncharged.
 
 **Pack switches itself off a few seconds after power-up?** Open **Advanced** → **Catch a dying pack**, pick the port, press it. It keeps re-opening the port and does the wake-up the instant the pack answers. Press **Stop catching** when it stays awake.
@@ -148,11 +148,12 @@ The bootloader cannot be erased by this tool, so a pack is always recoverable ov
 | Task | Where | Unlock needed |
 | --- | --- | --- |
 | Connect, live data, CSV | Top bar, Live | None |
-| One-tap wake-up | Live → Unlock battery (1 click) | None |
-| Restore normal limits | Yellow banner | Technician |
-| Read settings, export XML | Settings | None |
-| Write settings, calibrate | Settings, Calibration | Technician |
-| Firmware update, recovery, serial numbers | Firmware update, Calibration | Admin |
+| One-tap wake-up | Live → Wake up battery | None |
+| Restore normal limits | Yellow banner | None |
+| Firmware update, automatic recovery | Firmware update (tab hidden until unlocked) | Technician |
+| Settings, calibration, rescue, serial numbers, bootloader console | Settings, Calibration (tabs hidden until unlocked) | Admin |
+
+With no password the app shows only the Live and Log tabs and the wake-up button (for end customers). Anything above the current level is hidden, not greyed out.
 
 ---
 

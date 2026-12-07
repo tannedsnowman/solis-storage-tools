@@ -35,7 +35,7 @@
         <option value="custom">Custom…</option>
       </select>
       <input id="poll-interval-custom" type="number" min="0.3" step="0.1" value="1" title="Seconds" hidden>
-      <button id="padlock" class="padlock" title="Unlock to write settings, calibrate or update firmware"><svg class="icon icon-locked"><use href="#icon-lock"></use></svg><svg class="icon icon-unlocked"><use href="#icon-unlock"></use></svg><span id="padlock-label">Locked</span></button>
+      <button id="padlock" class="padlock" title="Service passwords: Technician for firmware, Admin for settings"><svg class="icon icon-locked"><use href="#icon-lock"></use></svg><svg class="icon icon-unlocked"><use href="#icon-unlock"></use></svg><span id="padlock-label">Locked</span></button>
     </div>
     <ul id="scan-list"></ul>
     <details id="advanced">
@@ -63,14 +63,14 @@
   <div id="rescue-banner" class="rescue-banner" hidden>
     <span id="rescue-banner-text"></span>
     <span class="spacer"></span>
-    <button id="rescue-restore" data-access="technician">Restore normal limits</button>
+    <button id="rescue-restore">Restore normal limits</button>
   </div>
 
   <nav class="tabs">
     <button class="tab active" data-tab="live">Live</button>
-    <button class="tab" data-tab="settings">Settings</button>
-    <button class="tab" data-tab="calibration">Calibration</button>
-    <button class="tab" data-tab="firmware">Firmware update</button>
+    <button class="tab" data-tab="settings" data-show="admin" hidden>Settings</button>
+    <button class="tab" data-tab="calibration" data-show="admin" hidden>Calibration</button>
+    <button class="tab" data-tab="firmware" data-show="technician" hidden>Firmware update</button>
     <button class="tab" data-tab="log">Log</button>
   </nav>
   </header>
@@ -83,8 +83,8 @@
         <span class="spacer"></span>
         <input id="csv-name" type="text" title="CSV file name (saved in Documents\Solis Storage Tools)">
         <button id="csv-record">Record CSV</button>
-        <button id="rescue-start" data-access="technician" title="Lower the under-voltage limits so a flat pack stays awake to charge">Low battery rescue</button>
-        <button id="one-click-unlock" class="one-click" title="Writes straight away, with no password and no confirm box: lowers the under-voltage protect and recover limits to just below the voltage the pack reads now, then switches both MOSFETs on">Unlock battery (1 click)</button>
+        <button id="rescue-start" data-access="admin" title="Lower the under-voltage limits so a flat pack stays awake to charge">Low battery rescue</button>
+        <button id="one-click-unlock" class="one-click" title="Writes straight away, with no password and no confirm box: lowers the under-voltage protect and recover limits to just below the voltage the pack reads now, then switches both MOSFETs on">Wake up battery</button>
       </div>
 
       <div class="tiles">
@@ -140,7 +140,7 @@
   <section id="tab-settings" class="tab-page" hidden>
     <div class="row">
       <button id="settings-read" class="primary">Read all</button>
-      <button id="settings-write" data-access="technician">Write changes</button>
+      <button id="settings-write" data-access="admin">Write changes</button>
       <button id="settings-export">Export XML</button>
       <button id="settings-import">Import XML</button>
       <input id="settings-import-file" type="file" accept=".xml" hidden>
@@ -164,11 +164,11 @@
         <table id="calibration-table">
           <thead><tr><th>Item</th><th>Pack reads</th><th>Actual</th><th></th><th>Before → after</th></tr></thead>
           <tbody>
-            <tr data-target="PackVoltage" data-unit="V"><td>Pack voltage</td><td class="pack-value"></td><td><input type="number" step="0.001"> V</td><td><button data-access="technician">Calibrate</button></td><td class="result"></td></tr>
-            <tr data-target="CellReference" data-unit="V"><td>Cell reference (average cell)</td><td class="pack-value"></td><td><input type="number" step="0.001"> V</td><td><button data-access="technician">Calibrate</button></td><td class="result"></td></tr>
-            <tr data-target="ChargeCurrent" data-unit="A"><td>Charge current</td><td class="pack-value"></td><td><input type="number" step="0.01"> A</td><td><button data-access="technician">Calibrate</button></td><td class="result"></td></tr>
-            <tr data-target="DischargeCurrent" data-unit="A"><td>Discharge current (positive)</td><td class="pack-value"></td><td><input type="number" step="0.01"> A</td><td><button data-access="technician">Calibrate</button></td><td class="result"></td></tr>
-            <tr data-target="ZeroCurrent" data-unit="A"><td>Zero current (nothing connected)</td><td class="pack-value"></td><td></td><td><button data-access="technician">Set zero</button></td><td class="result"></td></tr>
+            <tr data-target="PackVoltage" data-unit="V"><td>Pack voltage</td><td class="pack-value"></td><td><input type="number" step="0.001"> V</td><td><button data-access="admin">Calibrate</button></td><td class="result"></td></tr>
+            <tr data-target="CellReference" data-unit="V"><td>Cell reference (average cell)</td><td class="pack-value"></td><td><input type="number" step="0.001"> V</td><td><button data-access="admin">Calibrate</button></td><td class="result"></td></tr>
+            <tr data-target="ChargeCurrent" data-unit="A"><td>Charge current</td><td class="pack-value"></td><td><input type="number" step="0.01"> A</td><td><button data-access="admin">Calibrate</button></td><td class="result"></td></tr>
+            <tr data-target="DischargeCurrent" data-unit="A"><td>Discharge current (positive)</td><td class="pack-value"></td><td><input type="number" step="0.01"> A</td><td><button data-access="admin">Calibrate</button></td><td class="result"></td></tr>
+            <tr data-target="ZeroCurrent" data-unit="A"><td>Zero current (nothing connected)</td><td class="pack-value"></td><td></td><td><button data-access="admin">Set zero</button></td><td class="result"></td></tr>
           </tbody>
         </table>
       </div>
@@ -184,18 +184,25 @@
           </tbody>
         </table>
         <div class="row">
-          <button id="capacity-write" data-access="technician">Write capacity</button>
+          <button id="capacity-write" data-access="admin">Write capacity</button>
           <span class="spacer"></span>
           <span>SOC</span><input id="soc-new" type="number" min="0" max="100" step="1"> %
-          <button id="soc-write" data-access="technician">Set SOC</button>
+          <button id="soc-write" data-access="admin">Set SOC</button>
         </div>
+        <div class="row">
+          <span>SOC from voltage:</span>
+          <span id="soc-voltage-estimate" class="identity">Press Read.</span>
+          <span class="spacer"></span>
+          <button id="soc-voltage-use" data-access="admin" title="Puts the voltage SOC in the SOC box. Press Set SOC to write it.">Use this SOC</button>
+        </div>
+        <span class="identity">For a pack charged or discharged around the shunt: let it rest 30+ min with no current, press Read, then Use this SOC and Set SOC. Accurate only near full (≥ 3.40 V/cell) or empty; 20–90 % is a rough guess.</span>
         <span id="capacity-result" class="identity"></span>
       </div>
 
       <div class="panel">
         <div class="panel-title">Clock</div>
         <div class="row"><span>Pack:</span><strong id="clock-pack"></strong></div>
-        <div class="row"><span>PC:</span><span id="clock-pc"></span><span class="spacer"></span><button id="clock-set" data-access="technician">Set to PC time</button></div>
+        <div class="row"><span>PC:</span><span id="clock-pc"></span><span class="spacer"></span><button id="clock-set" data-access="admin">Set to PC time</button></div>
         <span id="clock-result" class="identity"></span>
       </div>
 
@@ -259,16 +266,17 @@
     <div class="panel">
       <div class="panel-title">Update <span id="update-battery" class="identity">Connect to the battery first.</span></div>
       <span class="identity">Normal update of the connected pack: the app restarts into the bootloader, then the file is sent (an OTA file is unwrapped first).</span>
-      <button id="update-firmware" class="primary" data-access="admin">Update firmware</button>
+      <button id="update-firmware" class="primary" data-access="technician">Update firmware</button>
     </div>
     <progress id="progress" max="100" value="0"></progress>
     <details id="recovery-section" class="panel">
       <summary class="panel-title">Recovery (pack stuck in the bootloader)</summary>
       <div class="row"><label for="port">Port</label><select id="port"></select></div>
       <div class="row">
-        <button id="repair" data-access="admin" title="Find the bootloader, upload the file, and run the unstick routine between tries">Automatic recovery</button>
+        <button id="repair" data-access="technician" title="Find the bootloader, upload the file, and run the unstick routine between tries">Automatic recovery</button>
         <span class="identity">Handshake at 57600/19200/9600, upload, and "unstick" between 3 tries.</span>
       </div>
+      <div data-show="admin" hidden>
       <div class="panel-title">Bootloader console</div>
       <span class="identity">Send commands by hand and read the replies. Frames are AA 55 CMD LEN DATA XOR (XOR added for you). Unknown commands may do anything: use on a stuck pack only.</span>
       <div class="row">
@@ -310,6 +318,7 @@
         <button id="sweep-start" data-access="admin" title="Sends every command in the range once, with the data above">Start sweep</button>
         <button id="sweep-stop">Stop</button>
       </div>
+      </div>
     </details>
     <div class="row"><span class="spacer"></span><button id="console-clear">Clear log</button></div>
     <pre id="recovery-log" class="log console-log"></pre>
@@ -338,7 +347,7 @@
   <dialog id="unlock-dialog">
     <form id="unlock-form" method="dialog" class="dialog-form">
       <strong>Unlock</strong>
-      <span class="identity">Technician: settings, calibration, rescue. Admin: also firmware, recovery, serial numbers.</span>
+      <span class="identity">Technician: firmware update and recovery. Admin: also settings, calibration, rescue and the bootloader console.</span>
       <input id="unlock-password" type="password" autocomplete="off" placeholder="Password">
       <span id="unlock-error" class="stale"></span>
       <div class="row">
