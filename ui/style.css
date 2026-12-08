@@ -217,3 +217,7 @@ button { display: inline-flex; align-items: center; justify-content: center; gap
 .chip { border-left: 3px solid var(--muted); }
 .chip.connected { border-left-color: color-mix(in srgb, #fff 45%, var(--accent)); }
 .chip.bootloader { border-left-color: color-mix(in srgb, #fff 45%, var(--warning)); }
+
+.update-banner { display: flex; align-items: center; gap: 8px; padding: 6px 12px; background: var(--line-soft); border-bottom: 1px solid var(--border); font-weight: 600; }
+.update-banner[hidden] { display: none; }
+.update-banner span { flex: 1; }

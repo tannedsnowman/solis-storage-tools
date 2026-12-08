@@ -70,3 +70,12 @@ After each package: `cargo build --release`, commit. Test against the real batte
 ## Test battery
 
 PACE 10 kWh, board SST22-1887-4.1, on COM7 (USB-RS232). Firmware 1.70 was re-flashed on 2026-10-29. Its settings export from before the brick is `docs/reference/settings-export-example.xml`; the owner will re-import it with PbmsTools (or this app, once package 6 is done).
+
+## Releases and self-update
+
+The app updates itself from GitHub releases (src/self_update.rs). To release:
+
+1. Bump the version in Cargo.toml **and** tauri.conf.json, then `cargo build --release`.
+2. Commit and push, then run `gh release create vX.Y.Z` with the exe uploaded as **SolisStorageTools.exe** (exact name) and the SOP PDF.
+
+At start the app checks the latest release. If the release is newer it shows "Update now". The update downloads the new exe, renames the running one to `.exe.old`, puts the new one in its place, and restarts. The `.old` file is deleted at the next start. Because it's one portable exe replaced in place, a second copy is never installed. There is no MSI/installer on purpose.

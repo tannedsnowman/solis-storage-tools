@@ -18,6 +18,7 @@ use solis_storage_tools::pace_calibration::{
 use solis_storage_tools::pace_commands::{self, AnalogData};
 use solis_storage_tools::pace_settings::{self, GroupDescription, GroupWriteResult, SettingValues, WritePlan};
 use solis_storage_tools::settings_xml::{self, ImportedSettings};
+use solis_storage_tools::self_update;
 use solis_storage_tools::port_scanner::{self, BatteryState, Connection, FoundBattery, PortCandidate};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -1608,7 +1609,47 @@ fn export_history_csv(app: AppHandle, state: State<AppState>, utc_offset_minutes
     Ok(path.display().to_string())
 }
 
+/// Asks GitHub for the latest release. Errors (offline) are shown quietly by the UI.
+#[tauri::command]
+async fn check_for_update() -> Result<self_update::UpdateCheck, String> {
+    tauri::async_runtime::spawn_blocking(|| self_update::check_for_update(env!("CARGO_PKG_VERSION")))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Downloads the latest exe, swaps it in place of this one and restarts. Only while disconnected,
+/// so it never cuts off a write or firmware update.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    {
+        let state = app.state::<AppState>();
+        let is_connected = state.connection.try_lock().map_or(true, |connection| connection.is_some());
+        if is_connected {
+            return Err("Disconnect from the battery first".into());
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let check = self_update::check_for_update(env!("CARGO_PKG_VERSION"))?;
+        let download_url = match (check.is_update_available, check.download_url) {
+            (true, Some(url)) => url,
+            _ => return Err(format!("Already up to date ({})", check.current_version)),
+        };
+        let exe_path = std::env::current_exe().map_err(|error| error.to_string())?;
+        let _ = app.emit("log", format!("Downloading version {}…", check.latest_version));
+        self_update::download_and_replace(&exe_path, &download_url)?;
+        let _ = app.emit("log", format!("Updated to {}, restarting…", check.latest_version));
+        std::process::Command::new(&exe_path).spawn().map_err(|error| format!("updated, but cannot restart: {error}"))?;
+        app.exit(0);
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn main() {
+    if let Ok(exe_path) = std::env::current_exe() {
+        std::thread::spawn(move || self_update::remove_old_exe(&exe_path));
+    }
     tauri::Builder::default()
         .manage(AppState::default())
         .setup(|app| {
@@ -1664,7 +1705,9 @@ fn main() {
             console_send_raw,
             console_sweep,
             console_stop,
-            console_file_data
+            console_file_data,
+            check_for_update,
+            install_update
         ])
         .run(tauri::generate_context!())
         .expect("failed to start");

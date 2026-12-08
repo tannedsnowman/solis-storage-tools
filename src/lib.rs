@@ -10,5 +10,6 @@ pub mod pace_commands;
 pub mod pace_frame;
 pub mod pace_settings;
 pub mod port_scanner;
+pub mod self_update;
 pub mod serial_link;
 pub mod settings_xml;

@@ -1743,3 +1743,28 @@ window.addEventListener("focus", refreshPortsQuietly);
 
 refreshPorts().then(selectLastUsedPort).catch(error => log("Ports: " + error));
 invoke("get_access_status").then(showAccess);
+
+// --- Self-update: one portable exe, replaced in place (never a second install) ---
+const updateBanner = element("update-banner");
+const updateInstallButton = element("update-install");
+const showUpdateIfAvailable = async () => {
+  try {
+    const check = await invoke("check_for_update");
+    if (!check.is_update_available) return;
+    element("update-text").textContent = `Version ${check.latest_version} is available (you have ${check.current_version}).`;
+    updateBanner.hidden = false;
+  } catch (error) {
+    console.log("Update check: " + error); // offline is fine
+  }
+};
+updateInstallButton.onclick = async () => {
+  setButtonBusy(updateInstallButton, true);
+  try {
+    await invoke("install_update"); // the app restarts on success
+  } catch (error) {
+    log("Update: " + error);
+    setButtonBusy(updateInstallButton, false);
+  }
+};
+element("update-later").onclick = () => { updateBanner.hidden = true; };
+showUpdateIfAvailable();
