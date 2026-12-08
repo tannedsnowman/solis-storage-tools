@@ -2,7 +2,15 @@
 
 For the engineer at the battery. PACE 16S packs (board SST22-1887 / P16S200A) over USB-RS232.
 
-Screenshots show example data; your pack's numbers will differ.
+Screenshots show example data; your pack's numbers will differ. Some were taken before the access levels changed, so they may show tabs that are now hidden until you unlock.
+
+**What you see depends on the padlock**
+
+- **Locked** (no password): Live and Log tabs, and the **Wake up battery** button. This is what end customers get.
+- **Technician**: adds the **Firmware update** tab (update and automatic recovery).
+- **Admin**: adds the **Settings** and **Calibration** tabs, **Low battery rescue**, and the bootloader console.
+
+Anything above your level is hidden, not greyed out.
 
 ---
 
@@ -60,7 +68,7 @@ No unlock is needed for any of this.
 
 **Use when:** the pack is flat, has shut its output off, and the inverter cannot see it. The cells must still be above **2.15 V** — below that the app refuses, and the pack must go back to the factory.
 
-**One tap:** Live tab → **Unlock battery (1 click)** (the orange button, top right).
+**One tap:** Live tab → **Wake up battery** (the orange button, top right). It works while locked.
 
 No password, no confirm box — one press, because on site you often have only seconds. It:
 
@@ -83,9 +91,9 @@ No password, no confirm box — one press, because on site you often have only s
 
 ## 4. Update the firmware
 
-### 4.1 Unlock as Admin
+### 4.1 Unlock as Technician
 
-Click the **padlock** (top right) → type the Admin password → **Unlock**. The padlock turns orange and reads "Admin". It locks itself again after 30 minutes idle.
+Click the **padlock** (top right) → type the Technician password (or Admin) → **Unlock**. The padlock turns orange and shows the level, and the **Firmware update** tab appears. It locks itself again after 30 minutes idle.
 
 ![Unlock dialog](images/04-unlock-admin.png)
 
@@ -143,7 +151,20 @@ The bootloader cannot be erased by this tool, so a pack is always recoverable ov
 
 ---
 
-## 6. Quick reference
+## 6. Set SOC from voltage (Admin)
+
+**Use when:** the pack was charged or discharged around its shunt (e.g. straight onto the cells), so the SOC it shows is wrong.
+
+1. Let the pack rest **30+ minutes** with no current flowing.
+2. Unlock as Admin → **Calibration** tab → **Read**.
+3. "SOC from voltage" shows an estimate from the average cell voltage.
+4. Press **Use this SOC** (fills the SOC box), then **Set SOC** to write it.
+
+Accurate only near full (≥ 3.40 V/cell) or near empty. Between 20 and 90 % it is a rough guess — best done after a full charge.
+
+---
+
+## 7. Quick reference
 
 | Task | Where | Unlock needed |
 | --- | --- | --- |
@@ -151,9 +172,7 @@ The bootloader cannot be erased by this tool, so a pack is always recoverable ov
 | One-tap wake-up | Live → Wake up battery | None |
 | Restore normal limits | Yellow banner | None |
 | Firmware update, automatic recovery | Firmware update (tab hidden until unlocked) | Technician |
-| Settings, calibration, rescue, serial numbers, bootloader console | Settings, Calibration (tabs hidden until unlocked) | Admin |
-
-With no password the app shows only the Live and Log tabs and the wake-up button (for end customers). Anything above the current level is hidden, not greyed out.
+| Settings, calibration, SOC from voltage, rescue, serial numbers, bootloader console | Settings, Calibration (tabs hidden until unlocked) | Admin |
 
 ---
 
