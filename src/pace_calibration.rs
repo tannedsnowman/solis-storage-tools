@@ -34,7 +34,9 @@ pub const CID2_SET_PACK_SERIAL_NUMBER: u8 = 0xC4;
 
 const WRITE_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
 const READ_REPLY_TIMEOUT: Duration = Duration::from_millis(800);
-const READ_ATTEMPTS: usize = 2;
+const READ_ATTEMPTS: usize = 3;
+/// A short gap before a retry, so the pack has finished with the last request (e.g. a live poll).
+const PAUSE_BEFORE_RETRY: Duration = Duration::from_millis(150);
 
 /// A calibration value may differ from the pack's own reading by this much (catches typos and wrong units).
 const MAXIMUM_VOLTAGE_CORRECTION_PERCENT: f64 = 5.0;
@@ -360,6 +362,9 @@ pub enum ControlAction {
     LedAlarmOff,
     BuzzerOn,
     BuzzerOff,
+    /// Clears "BMS locked" (the lockout after some alarms). PBmsTools: SystemLockDisable, behind the password "pace123".
+    SystemLockOff,
+    SystemLockOn,
     ClearHistory,
 }
 
@@ -378,6 +383,8 @@ impl ControlAction {
             Self::LedAlarmOff => (CID2_CONTROL_CATEGORY, vec![0x07]),
             Self::BuzzerOn => (CID2_CONTROL_CATEGORY, vec![0x0C]),
             Self::BuzzerOff => (CID2_CONTROL_CATEGORY, vec![0x0D]),
+            Self::SystemLockOff => (CID2_CONTROL_CATEGORY, vec![0x04]),
+            Self::SystemLockOn => (CID2_CONTROL_CATEGORY, vec![0x05]),
             Self::ClearHistory => (CID2_CLEAR_HISTORY, vec![]),
         }
     }
@@ -395,10 +402,25 @@ impl ControlAction {
             Self::LedAlarmOff => "LED alarm off",
             Self::BuzzerOn => "Buzzer alarm on",
             Self::BuzzerOff => "Buzzer alarm off",
+            Self::SystemLockOff => "Unlock BMS (system lock off)",
+            Self::SystemLockOn => "Lock BMS (system lock on)",
             Self::ClearHistory => "Clear history",
         }
     }
+
+    /// For the system lock: whether 0x44 control flag SYSTEM_LOCK_CONTROL_FLAG should be set afterwards.
+    /// The pack (P16S100A 1.70, tested 2026-12-08) does not reply to an unlock when it is already unlocked.
+    pub fn expected_system_lock(self) -> Option<bool> {
+        match self {
+            Self::SystemLockOn => Some(true),
+            Self::SystemLockOff => Some(false),
+            _ => None,
+        }
+    }
 }
+
+/// Bit in the 0x44 control flags that is set while the system lock is on (seen on COM8: 05 sets it, 04 clears it).
+pub const SYSTEM_LOCK_CONTROL_FLAG: u8 = 0x40;
 
 // --- Serial numbers ---
 
@@ -558,9 +580,17 @@ pub fn history_csv(records: &[HistoryRecord]) -> String {
 /// Sends a read (up to `READ_ATTEMPTS` times) and returns the INFO of an RTN 0 reply.
 pub fn read_info(link: &mut SerialLink, address: u8, cid2: u8, request_info: &[u8]) -> Result<Vec<u8>, String> {
     let mut problem = String::from("no reply");
-    for _ in 0..READ_ATTEMPTS {
-        let (_raw, frame) = link.request_pace(address, cid2, request_info, READ_REPLY_TIMEOUT);
-        let Some(frame) = frame else { continue };
+    for attempt in 0..READ_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(PAUSE_BEFORE_RETRY);
+        }
+        let (raw, frame) = link.request_pace(address, cid2, request_info, READ_REPLY_TIMEOUT);
+        let Some(frame) = frame else {
+            if !raw.is_empty() {
+                problem = format!("{} bytes but no valid frame: {}", raw.len(), String::from_utf8_lossy(&raw[..raw.len().min(80)]).trim());
+            }
+            continue;
+        };
         match pace_frame::parse_reply(&frame) {
             Ok(reply) if reply.return_code == 0 => return Ok(reply.info),
             Ok(reply) => problem = format!("answered {}", pace_frame::return_code_text(reply.return_code)),
@@ -747,6 +777,8 @@ mod tests {
         assert_eq!(ControlAction::DischargeMosfetOn.request(), (0x9B, vec![0]));
         assert_eq!(ControlAction::BalancingOn.request(), (0x99, vec![0x02]));
         assert_eq!(ControlAction::BuzzerOff.request(), (0x99, vec![0x0D]));
+        assert_eq!(ControlAction::SystemLockOff.request(), (0x99, vec![0x04]));
+        assert_eq!(ControlAction::SystemLockOn.request(), (0x99, vec![0x05]));
         assert_eq!(ControlAction::Sleep.request(), (0x9C, vec![]));
         assert_eq!(ControlAction::ClearHistory.request(), (0xB3, vec![]));
     }

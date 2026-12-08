@@ -1015,7 +1015,7 @@ function formatReading(row, value) {
 
 function showCalibrationReadings(analog) {
   for (const row of calibrationRows) {
-    row.querySelector(".pack-value").textContent = formatReading(row, calibrationReading(row.dataset.target, analog));
+    row.querySelector(".pack-value").textContent = analog ? formatReading(row, calibrationReading(row.dataset.target, analog)) : "";
   }
 }
 
@@ -1224,6 +1224,8 @@ const CONTROL_WARNINGS = {
   ChargeMosfetOff: "The pack stops taking charge until it is switched on again.",
   DischargeMosfetOff: "The pack stops giving power: anything it supplies switches off.",
   Sleep: "The pack goes to sleep and stops answering until it is woken (button or charger).",
+  SystemLockOn: "The BMS locks itself (\"BMS locked\") and may switch its output off until it is unlocked again.",
+  SystemLockOff: "Clears \"BMS locked\". Fix the alarm that caused it first.",
   ClearHistory: "Every record in the pack's history log is deleted. Read and export it first.",
 };
 

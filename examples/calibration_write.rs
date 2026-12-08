@@ -59,6 +59,40 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
 
+    if what == "flags" {
+        let alarms = pace_commands::parse_alarms(&pace_calibration::read_info(&mut link, ADDRESS, pace_commands::CID2_ALARMS, &[1])?)?;
+        println!(
+            "instruction {:#04X}, control {:#04X}, fault 1/2/3 {:#04X}/{:#04X}/{:#04X}",
+            alarms.instruction_flags, alarms.control_flags, alarms.fault_flags_1, alarms.fault_flags_2, alarms.fault_flags_3
+        );
+        return Ok(());
+    }
+
+    if let Some(action) = match what {
+        "lock-on" => Some(pace_calibration::ControlAction::SystemLockOn),
+        "lock-off" => Some(pace_calibration::ControlAction::SystemLockOff),
+        _ => None,
+    } {
+        let show_alarms = |link: &mut SerialLink, when: &str| -> Result<(), String> {
+            let alarms = pace_commands::parse_alarms(&pace_calibration::read_info(link, ADDRESS, pace_commands::CID2_ALARMS, &[1])?)?;
+            let texts: Vec<&str> = pace_commands::list_active_alarms(&alarms).iter().map(|alarm| alarm.text).collect();
+            println!(
+                "{when}: instruction {:#04X}, control {:#04X}, fault 1/2/3 {:#04X}/{:#04X}/{:#04X}, alarms {texts:?}",
+                alarms.instruction_flags, alarms.control_flags, alarms.fault_flags_1, alarms.fault_flags_2, alarms.fault_flags_3
+            );
+            Ok(())
+        };
+        show_alarms(&mut link, "Before")?;
+        let (cid2, info) = action.request();
+        println!("Writing {cid2:02X} {} ({})", pace_frame::bytes_to_hex(&info), action.title());
+        pace_calibration::send_write(&mut link, ADDRESS, cid2, &info)?;
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_secs(1));
+            show_alarms(&mut link, "After")?;
+        }
+        return Ok(());
+    }
+
     if let Some(kind) = match what {
         "bms-sn" => Some(SerialNumberKind::Bms),
         "pack-sn" => Some(SerialNumberKind::Pack),

@@ -1356,7 +1356,7 @@ fn console_file_data(state: State<AppState>, file_name: String, bytes: Vec<u8>, 
 
 #[derive(serde::Serialize)]
 struct CalibrationValues {
-    analog: AnalogData,
+    analog: Option<AnalogData>,
     capacity: Option<CapacityInfo>,
     clock: Option<ClockTime>,
     voltage_state_of_charge: Option<pace_calibration::VoltageStateOfChargeEstimate>,
@@ -1398,11 +1398,12 @@ async fn read_calibration_values(app: AppHandle) -> Result<CalibrationValues, St
         let mut connection = state.connection.lock().unwrap();
         let connection = running_connection(&mut connection)?;
         let address = connection.battery.address;
-        let analog = read_analog(connection)?;
         let mut problems = Vec::new();
+        // Not fatal: capacity and clock (and so Set SOC) still work when 0x42 does not answer here.
+        let analog = read_analog(connection).map_err(|problem| problems.push(problem)).ok();
         let capacity = pace_calibration::read_capacity(&mut connection.link, address).map_err(|problem| problems.push(problem)).ok();
         let clock = pace_calibration::read_clock(&mut connection.link, address).map_err(|problem| problems.push(problem)).ok();
-        let voltage_state_of_charge = pace_calibration::estimate_state_of_charge_from_voltage(&analog);
+        let voltage_state_of_charge = analog.as_ref().and_then(pace_calibration::estimate_state_of_charge_from_voltage);
         Ok(CalibrationValues { analog, capacity, clock, voltage_state_of_charge, problems })
     })
     .await
@@ -1494,7 +1495,18 @@ async fn run_control_action(app: AppHandle, action: ControlAction) -> Result<(),
         let address = connection.battery.address;
         let (cid2, info) = action.request();
         let _ = app.emit("log", format!("{} ({cid2:02X}) on {}…", action.title(), describe_pack(connection)));
-        pace_calibration::send_write(&mut connection.link, address, cid2, &info)?;
+        let write_result = pace_calibration::send_write(&mut connection.link, address, cid2, &info);
+        if let Some(should_be_locked) = action.expected_system_lock() {
+            // The pack stays silent when the lock is already in the asked state, so check the flag instead.
+            let alarms = pace_commands::parse_alarms(&pace_calibration::read_info(&mut connection.link, address, pace_commands::CID2_ALARMS, &[1])?)?;
+            let is_locked = alarms.control_flags & pace_calibration::SYSTEM_LOCK_CONTROL_FLAG != 0;
+            if is_locked != should_be_locked {
+                return Err(format!("{}: lock is still {}", action.title(), if is_locked { "on" } else { "off" }));
+            }
+            let _ = app.emit("log", format!("{}: done, system lock is {}", action.title(), if is_locked { "on" } else { "off" }));
+            return Ok(());
+        }
+        write_result?;
         let _ = app.emit("log", format!("{}: accepted (RTN 0)", action.title()));
         Ok(())
     })
